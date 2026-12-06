@@ -1,5 +1,170 @@
 # Recco — Movie Recommendation System
 
+[English](#english) | [한국어](#한국어)
+
+## English
+
+NYU CS-GY 6083 (Fall 2026) team project · Jonghyun Jeong, Seho Kim, Harry Song
+
+A movie recommendation web application built on Flask (Python 3.12) and MySQL 8.0.
+
+> 🤖 **If you use an AI agent (Claude Code, Codex, Cursor, etc.)**
+> The project settings, schema, rules, and how to run and verify the project are documented in [`AGENTS.md`](AGENTS.md).
+> Agents are set up to read this file before they start working (for Claude Code, [`CLAUDE.md`](CLAUDE.md) imports `AGENTS.md`).
+> When settings or rules change, **please update `AGENTS.md` in the same commit**. Put personal notes in `CLAUDE.local.md` (excluded from git).
+
+---
+
+## Setting Up the Development Environment
+
+All team members use the same environment through Docker (MySQL 8.0, Python 3.12, identical library versions).
+
+### 1. Prerequisites
+
+- Install and start [Docker Desktop](https://www.docker.com/products/docker-desktop/) (works on Windows / macOS / Linux)
+- Git
+
+### 2. Configuration before the first run (env)
+
+```bash
+git clone https://github.com/prosh828/nyu26-pdb-project.git
+cd nyu26-pdb-project
+cp env/.env.example env/.env        # Windows: copy env\.env.example env\.env
+```
+
+Open `env/.env` and **put your TMDB API key after `TMDB_API_KEY=`** (for movie posters).
+
+1. Sign up at https://www.themoviedb.org and get an API key at [Settings → API](https://www.themoviedb.org/settings/api) (free, non-commercial use)
+2. Copy the **API Key** (32 characters, v3) and paste it after `TMDB_API_KEY=`
+
+- The app runs without a key, but without posters. You can add the key later and fill in the posters with `docker compose -f env/docker-compose.yml run --rm posters`.
+- `env/.env` is not committed to git (.gitignore). **Do not commit the key or paste it into chats or PRs.**
+- Leave the other values (ports, passwords, etc.) at their defaults.
+
+### 3. Run
+
+```bash
+docker compose -f env/docker-compose.yml up -d --build
+```
+
+> The Docker configuration files are in `env/`, so run the command **from the repository root** with `-f env/docker-compose.yml`.
+> If adding it every time is tedious, run `export COMPOSE_FILE=env/docker-compose.yml` (Windows PowerShell: `$env:COMPOSE_FILE="env/docker-compose.yml"`) once, and then plain `docker compose ...` is enough.
+
+This single command handles all of the following automatically.
+
+- Creates the MySQL 8.0 container and applies the schema in `db/init/` (10 tables) and the sample data
+- **Automatically downloads and imports MovieLens `ml-latest-small`** (`loader` container, first run only, about 10 seconds)
+- Builds and starts the Flask app image (it starts after the import has finished)
+- **Fills in the TMDB poster URLs** (`posters` container, in the background, about 4–5 minutes on the first run). The app does not wait for it and comes up right away; posters appear as they are filled in. Progress: `docker compose -f env/docker-compose.yml logs -f posters`
+- Creates demo accounts (password = username): `admin` (administrator), `alice`, `bob`, `carol`, `david`, `eve`, `frank`
+  - If there is no sample data (when `02_sample_data.sql` has been removed), the app creates an administrator from the `ADMIN_*` values in `env/.env` (default `admin` / `admin1234`).
+
+The first run takes about 1–2 minutes for image downloads and DB initialization. Without an internet connection, the app starts with the sample data only (no MovieLens), and you can import MovieLens later with `docker compose -f env/docker-compose.yml run --rm loader`. Everything is ready when `recco-db` shows `healthy` in `docker compose -f env/docker-compose.yml ps`.
+
+### 4. Access
+
+| Service | Address | Notes |
+|---|---|---|
+| Flask app | http://localhost:5001 | Check the DB connection and the table list at `/health` |
+| Adminer (DB GUI) | http://localhost:8081 | Server `db`, user `recco`, password `reccopass`, DB `recco` |
+| Direct MySQL access | `localhost:3307` | DBeaver, MySQL Workbench, etc. |
+
+### 5. Data that gets loaded
+
+| | Sample data (`db/init/02_sample_data.sql`) | MovieLens (`db/import/movielens.sql`) |
+|---|---|---|
+| Movies | 20 movies (`movie_id` 1–20) | about 9,700 movies (`movie_id` = MovieLens movieId + 1000) |
+| Users | 7 demo accounts (`user_id` 1–7) | 610 users who left ratings (`ml_user_N`, `user_id` = userId + 1000, **cannot log in**) |
+| Ratings | 56 | about 100,000 (1996–2018) |
+
+- 19 of the 20 sample movies are also in MovieLens and are merged into the same movie (matched by `tmdb_id`; the MovieLens genres are added).
+- Titles are split, for example `Matrix, The (1999)` becomes the title `The Matrix` plus the year `1999`. The 5 pairs of duplicate movies with the same title and year are merged into one.
+- `poster_url` and any empty `runtime` are filled in from TMDB (image files are not stored, only `https://image.tmdb.org/...` URLs). Movies that TMDB does not have stay empty.
+- When posters are shown on a page, the TMDB terms of use require the site to display the sentence "This product uses the TMDB API but is not endorsed or certified by TMDB."
+- **If you want to use only the sample data** (for example, to compare the `sql/04_test_queries.sql` results with Part 2): put `LOAD_MOVIELENS=false` in `env/.env` and run `docker compose -f env/docker-compose.yml down -v && docker compose -f env/docker-compose.yml up -d`.
+
+### 6. Changing settings (optional)
+
+After changing values in `env/.env`, the containers must be recreated for the change to take effect:
+
+```bash
+docker compose -f env/docker-compose.yml up -d
+```
+
+---
+
+## Common Commands
+
+```bash
+docker compose -f env/docker-compose.yml ps                 # Check status
+docker compose -f env/docker-compose.yml logs -f app        # View the app log
+docker compose -f env/docker-compose.yml exec db mysql -urecco -preccopass recco   # MySQL console
+docker compose -f env/docker-compose.yml down               # Stop (keeps the data)
+docker compose -f env/docker-compose.yml down -v            # Stop + completely reset the DB
+docker compose -f env/docker-compose.yml up -d --build      # Rebuild after changing requirements.txt
+
+# Re-run the MovieLens import (skipped if it is already there)
+docker compose -f env/docker-compose.yml run --rm loader
+
+# Re-run the poster URL fill (only looks up movies that are still empty)
+docker compose -f env/docker-compose.yml run --rm posters
+
+# Run the Part 2 test queries (on a DB freshly started with LOAD_MOVIELENS=false; the 3 EXPECTED ERRORs are intentional)
+docker compose -f env/docker-compose.yml exec -T db mysql -urecco -preccopass --force -t recco < sql/04_test_queries.sql
+```
+
+## Team Working Rules
+
+- **Schema changes** are made only through the SQL files in `db/init/` and are committed. The init scripts run only when the DB is empty, so after pulling a commit that changes the schema, re-apply it with `docker compose -f env/docker-compose.yml down -v && docker compose -f env/docker-compose.yml up -d`.
+- The files run in file-name order, so add new ones with a number, such as `03_views.sql`.
+- The schema and sample data in `db/init/` and the queries in `sql/` were copied from `part2/sql/`. From now on, edit the files at the repository root and leave `part2/` as it is, as the record of what was submitted.
+- The `app/` code is mounted into the container, so it reloads automatically when you save.
+- MovieLens is downloaded automatically (kept in a Docker volume, not committed to git). To use a CSV you downloaded yourself, put it in `data/ml-latest-small/` (see `data/README.md`).
+- To change the import rules (title clean-up, duplicate merging, ID mapping), edit `db/import/movielens.sql` and then bring the stack up again with `down -v`.
+- All times are stored in UTC.
+
+## Project Structure
+
+```
+.
+├── AGENTS.md              # Project context for AI agents (imported by CLAUDE.md)
+├── CLAUDE.md
+├── env/                   # Docker environment settings
+│   ├── docker-compose.yml # db / app / adminer service definitions
+│   └── .env.example       # Example for overriding settings (cp to env/.env, optional)
+├── app/                   # Flask application
+│   ├── Dockerfile
+│   ├── requirements.txt
+│   └── recco/
+│       ├── __init__.py    # App creation, routes, CLI commands
+│       ├── db.py          # PyMySQL connection
+│       ├── movielens.py   # MovieLens download and import (`flask import-movielens`)
+│       ├── tmdb.py        # Fills in TMDB poster URLs (`flask fetch-posters`)
+│       └── templates/
+├── db/init/               # SQL applied automatically on the container's first start
+│   ├── 01_schema.sql      # 10 tables, keys, constraints, indexes
+│   └── 02_sample_data.sql # Sample data (including demo accounts)
+├── sql/                   # SQL you run by hand
+│   ├── 03_queries.sql     # The 11 queries the app will send (%(name)s placeholders, for reference)
+│   └── 04_test_queries.sql# The same queries with concrete values (for testing)
+├── db/import/
+│   └── movielens.sql      # MovieLens CSV → tables (run by the loader container)
+├── data/                  # Where to put a MovieLens CSV you downloaded yourself (optional, git-ignored)
+└── part2/                 # Part 2 relational design materials (diagrams, report, submission)
+```
+
+## Troubleshooting
+
+- **`port is already allocated`**: Another program is using that port. Change `DB_HOST_PORT`, `APP_HOST_PORT` or `ADMINER_HOST_PORT` in `env/.env`.
+- **Why 5001 instead of 5000?**: On macOS, the AirPlay Receiver (ControlCenter) uses port 5000. The port inside the container stays 5000; only the host side is mapped to 5001.
+- **I changed the schema but nothing changed**: Run `docker compose -f env/docker-compose.yml down -v` and bring the stack up again.
+- **`no configuration file provided`**: Make sure you ran the command from the repository root with `-f env/docker-compose.yml`.
+- **The app keeps restarting**: Check the error with `docker compose -f env/docker-compose.yml logs app`.
+
+---
+
+## 한국어
+
 NYU CS-GY 6083 (Fall 2026) 팀 프로젝트 · Jonghyun Jeong, Seho Kim, Harry Song
 
 Flask(Python 3.12) + MySQL 8.0 기반 영화 추천 웹 애플리케이션입니다.
