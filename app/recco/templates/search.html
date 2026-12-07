@@ -13,6 +13,10 @@
     display: block; margin-top: .3rem; min-width: 11rem; padding: .45rem .5rem;
     background: #222; color: #e5e5e5; border: 1px solid #444; border-radius: 4px; font: inherit;
   }
+  .filters input[type=number] {
+    display: block; margin-top: .3rem; width: 6.5rem; padding: .45rem .5rem;
+    background: #222; color: #e5e5e5; border: 1px solid #444; border-radius: 4px; font: inherit;
+  }
   .filters .reset { color: #b3b3b3; font-size: .85rem; padding-bottom: .5rem; }
   #search-results { min-height: 12rem; transition: opacity .1s ease; }
   #search-results.loading { opacity: .5; }
@@ -41,6 +45,14 @@
         {% endfor %}
       </select>
     </label>
+    <label>Released from
+      <input type="number" name="year_from" min="{{ year_min }}" max="{{ year_max }}" placeholder="e.g. 1990"
+             value="{{ year_from if year_from is not none else '' }}">
+    </label>
+    <label>to
+      <input type="number" name="year_to" min="{{ year_min }}" max="{{ year_max }}" placeholder="e.g. 2010"
+             value="{{ year_to if year_to is not none else '' }}">
+    </label>
     <noscript><button type="submit">Apply</button></noscript>
     <a class="reset" href="{{ url_for('search.search_page', q=q) }}">Clear filters</a>
   </form>
@@ -61,7 +73,7 @@
 
       function query() {
         var params = new URLSearchParams();
-        ["q", "genre", "min_rating"].forEach(function (k) {
+        ["q", "genre", "min_rating", "year_from", "year_to"].forEach(function (k) {
           var value = form.elements[k].value;
           if (value) params.set(k, value);
         });
@@ -102,6 +114,8 @@
         e.preventDefault();
         form.genre.value = "";
         form.min_rating.value = "";
+        form.year_from.value = "";
+        form.year_to.value = "";
         schedule(0);
       });
     })();

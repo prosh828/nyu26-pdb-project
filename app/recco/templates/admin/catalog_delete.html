@@ -1,0 +1,25 @@
+{# Use case 10: confirm before deleting a movie (the delete cascades). #}
+{% extends "admin/_layout.html" %}
+{% block title %}Delete movie - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head">
+    <p><a href="{{ url_for('admin.catalog') }}">&larr; Catalogue</a></p>
+    <h1>Delete "{{ movie.title }}"{% if movie.release_year %} ({{ movie.release_year }}){% endif %}?</h1>
+    <p>This cannot be undone. The database also removes every row that refers to this movie:</p>
+  </header>
+  <section class="panel">
+    <table class="data">
+      <tbody>
+        <tr><td>Ratings and reviews</td><td class="n">{{ dependents.ratings }}</td></tr>
+        <tr><td>Viewing events</td><td class="n">{{ dependents.view_events }}</td></tr>
+        <tr><td>Watchlist entries</td><td class="n">{{ dependents.watchlist }}</td></tr>
+        <tr><td>Hidden-movie entries</td><td class="n">{{ dependents.hidden }}</td></tr>
+        <tr><td>Recommendation rows (as the movie or the seed)</td><td class="n">{{ dependents.recommendations }}</td></tr>
+      </tbody>
+    </table>
+    <form class="form-actions" method="post">
+      <button type="submit" class="btn danger">Delete movie</button>
+      <a href="{{ url_for('admin.catalog_edit', movie_id=movie.movie_id) }}">Cancel</a>
+    </form>
+  </section>
+{% endblock %}

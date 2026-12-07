@@ -1,9 +1,9 @@
 """Admin area: the sub-menu pages under /admin (admin role only).
 
   /admin                    overview with links to every section (route in pages.py)
-  /admin/catalog            catalogue management: movies and genre tags    (placeholder)
-  /admin/data               MovieLens CSV upload into movies/genres/ratings (placeholder)
-  /admin/recommendations    popular / genre / item-to-item algorithms       (placeholder)
+  /admin/catalog            catalogue management: movies and genre tags    (recco/catalog.py)
+  /admin/data               MovieLens import and TMDB posters              (recco/data.py)
+  /admin/recommendations    regenerate the stored lists for every user     (recco/recommend.py)
   /admin/stats              statistics with charts, ?days=7|30|90|365|all
   GET /api/admin/stats      the same numbers as JSON
 
@@ -26,15 +26,16 @@ SECTIONS = [
     ("admin.catalog", "Catalogue",
      "Add, edit and delete movies and their genre tags."),
     ("admin.data", "Data loading",
-     "Upload MovieLens CSV files into movies, genres and ratings, then add poster links."),
-    ("admin.recommendations", "Recommendations",
-     "Manage the popular, genre and item-to-item recommendation algorithms."),
+     "Import the MovieLens CSV files into movies, genres and ratings, then add poster links."),
+    ("recommend.admin_page", "Recommendations",
+     "See the stored genre, item-to-item and popular lists and regenerate them for every user."),
 ]
 
 FINISHED = 90                    # progress >= 90 means finished (AGENTS.md business rules)
 DEFAULT_RUNTIME = 100            # minutes, when TMDB had no runtime (same as the watch page)
 GENRE_MIN_RATINGS = 3            # a genre needs this many ratings to get an average
 TOP_PLAYED = 10
+TOP_RATED_COUNT = 10             # most-rated movies list (use case 13)
 WINDOWS = {"7": 7, "30": 30, "90": 90, "365": 365, "all": None}
 WINDOW_LABELS = {"7": "Last 7 days", "30": "Last 30 days", "90": "Last 90 days",
                  "365": "Last 12 months", "all": "All time"}
@@ -123,6 +124,17 @@ LIMIT %(limit)s
 """
 
 
+# Part 2 query (11b): most-rated movies, all time.
+MOST_RATED_SQL = """
+SELECT m.movie_id, m.title, COUNT(*) AS n_ratings, AVG(r.score) AS avg_score
+FROM ratings r
+JOIN movies m ON m.movie_id = r.movie_id
+GROUP BY m.movie_id, m.title
+ORDER BY n_ratings DESC, avg_score DESC, m.title
+LIMIT %(limit)s
+"""
+
+
 def _f(value, digits=2):
     return round(float(value), digits) if value is not None else None
 
@@ -194,6 +206,8 @@ def load_stats(window=DEFAULT_WINDOW, now=None):
         buckets = {int(r["bucket"]): r["n"] for r in cur.fetchall()}
         cur.execute(TOP_PLAYED_SQL, p)
         top = cur.fetchall()
+        cur.execute(MOST_RATED_SQL, {"limit": TOP_RATED_COUNT})
+        most_rated = cur.fetchall()
     pairs, finished = int(viewing["watched_pairs"]), int(viewing["finished_pairs"])
     return {
         "window": {"key": window, "label": WINDOW_LABELS[window], "days": days,
@@ -213,6 +227,9 @@ def load_stats(window=DEFAULT_WINDOW, now=None):
         },
         "score_distribution": [{"label": f"{s / 2:.1f}", "value": scores.get(s / 2, 0)}
                                for s in range(1, 11)],
+        "most_rated": [{"movie_id": r["movie_id"], "label": f"{r['title']} (avg {float(r['avg_score']):.1f})",
+                        "title": r["title"], "value": r["n_ratings"], "avg_score": _f(r["avg_score"])}
+                       for r in most_rated],
         "genre_averages": [{"label": g["name"], "value": _f(g["avg_score"]), "count": g["n"]}
                            for g in genres],
         "ratings_by_year": _fill_years(by_year, "ratings"),
@@ -227,17 +244,13 @@ def load_stats(window=DEFAULT_WINDOW, now=None):
 
 
 # --- pages ----------------------------------------------------------------------
-def _placeholder(section, planned):
-    _, label, purpose = next(entry for entry in SECTIONS if entry[0] == section)
-    return render_template("admin/placeholder.html", label=label, purpose=purpose, planned=planned)
-
-
 @bp.route("/admin/stats")
 @admin_required
 def stats():
     window = _window()
     return render_template("admin/stats.html", stats=load_stats(window), windows=WINDOW_LABELS,
-                           finished=FINISHED, genre_min_ratings=GENRE_MIN_RATINGS, top_limit=TOP_PLAYED)
+                           finished=FINISHED, genre_min_ratings=GENRE_MIN_RATINGS, top_limit=TOP_PLAYED,
+                           most_rated_limit=TOP_RATED_COUNT)
 
 
 @bp.route("/api/admin/stats")
@@ -246,35 +259,6 @@ def stats_api():
     return jsonify(load_stats(_window()))
 
 
-@bp.route("/admin/catalog")
-@admin_required
-def catalog():
-    return _placeholder("admin.catalog", [
-        "Search the catalogue and open a movie to edit its title, year, runtime and poster link.",
-        "Add a new movie and tag it with genres.",
-        "Add, rename and delete genre tags (a genre still used by a movie cannot be deleted).",
-        "Delete a movie (its ratings, views and list entries go with it).",
-    ])
 
 
-@bp.route("/admin/data")
-@admin_required
-def data():
-    return _placeholder("admin.data", [
-        "Upload MovieLens movies.csv, ratings.csv and links.csv.",
-        "Insert them into movies, genres, movie_genres and ratings in one transaction.",
-        "Fill poster links from TMDB for the new movies.",
-        "Show a summary of what was inserted, merged or skipped.",
-    ])
-
-
-@bp.route("/admin/recommendations")
-@admin_required
-def recommendations():
-    return _placeholder("admin.recommendations", [
-        "Popular: the most-rated movies chart, shared by everyone.",
-        "Genre: top-rated movies in each user's favourite genres.",
-        "Item-to-item: \"Because you liked X\" lists from co-rated movies.",
-        "Regenerate the stored lists and see when each was last refreshed.",
-    ])
 

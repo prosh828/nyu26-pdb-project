@@ -1,0 +1,80 @@
+{# Use case 10: movie list with search and paging, and the genre tags. #}
+{% extends "admin/_layout.html" %}
+{% block title %}Catalogue - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head stats-head">
+    <div>
+      <h1>Catalogue</h1>
+      <p>{{ total }} movie{{ '' if total == 1 else 's' }}{% if q %} matching "{{ q }}"{% endif %}. Add, edit or delete movies and their genre tags.</p>
+    </div>
+    <a class="btn primary" href="{{ url_for('admin.catalog_new') }}">Add movie</a>
+  </header>
+
+  <form class="toolbar" method="get" action="{{ url_for('admin.catalog') }}" role="search">
+    <label>Title <input type="search" name="q" value="{{ q }}" placeholder="Search titles"></label>
+    <button type="submit" class="btn">Search</button>
+    {% if q %}<a href="{{ url_for('admin.catalog') }}">Clear</a>{% endif %}
+  </form>
+
+  <section class="panel">
+    <table class="data">
+      <thead><tr><th class="n">ID</th><th>Title</th><th class="n">Year</th><th class="n">Runtime</th>
+        <th>Genres</th><th class="n">Ratings</th><th></th></tr></thead>
+      <tbody>
+        {% for m in movies %}
+          <tr>
+            <td class="n">{{ m.movie_id }}</td>
+            <td><a href="{{ url_for('watch.watch_page', movie_id=m.movie_id) }}">{{ m.title }}</a></td>
+            <td class="n">{{ m.release_year or '' }}</td>
+            <td class="n">{{ (m.runtime ~ ' min') if m.runtime else '' }}</td>
+            <td>{{ m.genres or '' }}</td>
+            <td class="n">{{ m.rating_count }}</td>
+            <td class="actions">
+              <a href="{{ url_for('admin.catalog_edit', movie_id=m.movie_id) }}">Edit</a>
+              <a class="danger" href="{{ url_for('admin.catalog_delete', movie_id=m.movie_id) }}">Delete</a>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="7">No movies found.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if pages > 1 %}
+      <nav class="pager" aria-label="Pages">
+        {% if page > 1 %}<a href="{{ url_for('admin.catalog', q=q or none, page=page - 1) }}">&larr; Previous</a>{% endif %}
+        <span>Page {{ page }} of {{ pages }}</span>
+        {% if page < pages %}<a href="{{ url_for('admin.catalog', q=q or none, page=page + 1) }}">Next &rarr;</a>{% endif %}
+      </nav>
+    {% endif %}
+  </section>
+
+  <h2 class="section-title" id="genres">Genres <span>{{ genres | length }} tags; a genre still used by a movie cannot be deleted</span></h2>
+  <section class="panel">
+    <table class="data">
+      <thead><tr><th>Name</th><th class="n">Movies</th><th>Rename</th><th></th></tr></thead>
+      <tbody>
+        {% for g in genres %}
+          <tr>
+            <td>{{ g.name }}</td>
+            <td class="n">{{ g.movie_count }}</td>
+            <td>
+              <form class="inline" method="post" action="{{ url_for('admin.genre_rename', genre_id=g.genre_id) }}">
+                <input type="text" name="name" value="{{ g.name }}" maxlength="{{ genre_max }}" required aria-label="New name for {{ g.name }}">
+                <button type="submit" class="btn">Rename</button>
+              </form>
+            </td>
+            <td>
+              <form class="inline" method="post" action="{{ url_for('admin.genre_delete', genre_id=g.genre_id) }}">
+                <button type="submit" class="btn danger" {% if g.movie_count %}disabled title="Used by {{ g.movie_count }} movie{{ '' if g.movie_count == 1 else 's' }}"{% endif %}>Delete</button>
+              </form>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <form class="inline add-genre" method="post" action="{{ url_for('admin.genre_add') }}">
+      <label>New genre <input type="text" name="name" maxlength="{{ genre_max }}" required></label>
+      <button type="submit" class="btn primary">Add genre</button>
+    </form>
+  </section>
+{% endblock %}

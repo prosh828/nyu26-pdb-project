@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "_movies.html" import movie_row, tmdb_attribution %}
+{% block title %}Top rated by genre - Recco{% endblock %}
+{% block body_class %}browse{% endblock %}
+{% block main_class %}browse-main{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='carousel.css') }}">
+<style>
+  .hero { padding: 0 3rem 1rem; }
+  .hero h1 { margin: 0 0 .25rem; font-size: 2rem; color: #fff; }
+  .hero p { margin: 0; color: #b3b3b3; }
+  @media (max-width: 600px) { .hero { padding-left: 1rem; padding-right: 1rem; } }
+</style>
+{% endblock %}
+
+{% block content %}
+  <section class="hero">
+    <h1>Top rated by genre</h1>
+    <p>The highest average scores in each genre, among movies with at least {{ min_ratings }} ratings.</p>
+  </section>
+
+  {% for row in rows %}
+    {{ movie_row(row) }}
+  {% else %}
+    <p class="empty">No genre has a movie with {{ min_ratings }} or more ratings yet.</p>
+  {% endfor %}
+
+  {{ tmdb_attribution() }}
+  <script src="{{ url_for('static', filename='carousel.js') }}"></script>
+{% endblock %}

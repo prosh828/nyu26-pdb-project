@@ -10,6 +10,8 @@
   .profile h1 { margin: 0 0 .75rem; color: #fff; font-size: 2rem; }
   .profile dl { max-width: 36rem; color: #d4d4d4; }
   .profile dt { color: #a3a3a3; }
+  .refresh-recs { margin-top: .5rem; padding: .4rem .8rem; background: #e50914; color: #fff; border: 0;
+    border-radius: 4px; font: inherit; cursor: pointer; }
   @media (max-width: 600px) { .profile { padding: 0 1rem; } }
 </style>
 {% endblock %}
@@ -35,6 +37,22 @@
       </div>
     </section>
   {% endif %}
+
+  <section class="row recs-head">
+    <div class="row-head">
+      <h2>Your recommendations</h2>
+      <p>Movies you rated, finished or hid never appear here, and a movie shown in one of your lists
+        stays out of the others for 24 hours.</p>
+      <form method="post" action="{{ url_for('recommend.refresh') }}">
+        <button type="submit" class="refresh-recs">Refresh my recommendations</button>
+      </form>
+    </div>
+  </section>
+  {% for row in recommendation_rows %}
+    {{ movie_row(row) }}
+  {% else %}
+    <section class="row"><div class="row-head"><p>No recommendations yet. Rate a few movies you like, then refresh.</p></div></section>
+  {% endfor %}
 
   {{ movie_row(watchlist_row, actions="watchlist") }}
   {{ movie_row(hidden_row, actions="hidden") }}

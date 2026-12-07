@@ -21,6 +21,8 @@
   </section>
 
   {% if continue_row %}{{ movie_row(continue_row, actions="continue") }}{% endif %}
+  {% for row in recommendation_rows %}{{ movie_row(row) }}{% endfor %}
+  {% if trending_row %}{{ movie_row(trending_row) }}{% endif %}
 
   {% for row in collections %}
     {{ movie_row(row) }}

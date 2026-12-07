@@ -98,6 +98,9 @@
       {{ chart("genre-avg", "Average rating by genre",
                "Mean score of every rating on a movie in the genre (genres with at least " ~ genre_min_ratings ~ " ratings).",
                stats.genre_averages, kind="bar", value_name="Average", format="score", extra=("count", "Ratings")) }}
+      {{ chart("most-rated", "Most-rated movies", "The " ~ most_rated_limit ~ " movies with the most ratings, all time.",
+               stats.most_rated, kind="bar", value_name="Ratings",
+               empty="No ratings yet.") }}
       {% set review_years = stats.reviews_by_year | selectattr('value') | list %}
       {{ chart("reviews-year", "Reviews per year", "Ratings that came with review text, from the first year with a review.",
                stats.reviews_by_year[stats.reviews_by_year.index(review_years[0]):] if review_years else [],

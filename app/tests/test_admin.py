@@ -62,6 +62,12 @@ class StatsTest(AdminTestCase):
         self.assertEqual([p["value"] for p in s["progress_buckets"]], [0, 0, 0, 0, 1, 1, 0, 0, 0, 1])
         self.assertEqual([(p["movie_id"], p["value"]) for p in s["top_played"]], [(1, 2), (2, 1)])
 
+    def test_most_rated_movies(self):
+        """Use case 13 / Part 2 query 11b: all time, most ratings first."""
+        most = self.stats("7")["most_rated"]
+        self.assertEqual([(m["movie_id"], m["value"], m["avg_score"]) for m in most], [(1, 3, 4.0), (2, 1, 2.5)])
+        self.assertEqual(most[0]["label"], "Test Movie (avg 4.0)")
+
     def test_plays_per_day_has_every_day_of_the_window(self):
         plays = self.stats("7")["plays"]
         self.assertEqual(plays["unit"], "day")
@@ -95,14 +101,15 @@ class AdminPagesTest(AdminTestCase):
             self.assertIn('aria-current="page"', html, path)
             for _, label, _ in admin.SECTIONS:
                 self.assertIn(f">{label}</a>", html, path)
-        self.assertIn("Coming soon", self.client.get("/admin/catalog").get_data(as_text=True))
+            self.assertNotIn("Coming soon", html, path)             # every section is built now
 
     def test_stats_page_and_api(self):
         self.login("admin", "adminpass")
         html = self.client.get("/admin/stats?days=nonsense").get_data(as_text=True)
         self.assertIn('aria-current="true">Last 30 days</a>', html)              # bad value -> default
         html = self.client.get("/admin/stats?days=all").get_data(as_text=True)  # fixtures are from March 2026
-        for chart_id in ("score-dist", "ratings-year", "genre-avg", "active-year", "plays", "progress", "top-played"):
+        for chart_id in ("score-dist", "ratings-year", "genre-avg", "most-rated", "active-year", "plays", "progress",
+                         "top-played"):
             self.assertIn(f'id="{chart_id}" data-kind=', html)
         self.assertIn("admin-charts.js", html)
         body = self.client.get("/api/admin/stats?days=all").get_json()
