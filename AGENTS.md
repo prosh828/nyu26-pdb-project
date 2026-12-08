@@ -35,7 +35,8 @@ app/                     Flask app (Dockerfile, requirements.txt, recco/ package
   recco/data.py          use case 11: /admin/data MovieLens CSV upload/import (same script as the loader) + TMDB posters
   recco/recommend.py     use cases 8 + 12: generate (Part 2 query 8) and serve (query 9) the stored genre / item_cf /
                          popular lists; rows on `/` and `/home`, POST /recommendations/refresh, GET /api/recommendations,
-                         /admin/recommendations (regenerate for every user who can sign in)
+                         /admin/recommendations (regenerate everyone or one user, preview without stamping);
+                         lists older than 24 h regenerate on the next visit. Rules: docs/recommendations.md
   recco/templates/admin/ admin pages; `_layout.html` draws the sub-menu (+ static/admin.css, static/admin-charts.js)
   recco/templates/       Jinja pages; `base.html` holds the role-aware navigation
   recco/movies.py        `GET /api/movies` JSON API (title search + pagination, incl. poster_url); its SQL lives here

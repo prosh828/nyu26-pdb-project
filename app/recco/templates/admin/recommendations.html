@@ -5,7 +5,8 @@
   <header class="page-head">
     <h1>Recommendations</h1>
     <p>Every user has three kinds of stored, ranked lists. Regenerating appends a new list per user and
-      strategy; the newest one is what users see.</p>
+      strategy; the newest one is what users see. Lists also regenerate by themselves when a user opens the
+      site and their newest run is missing or older than {{ stale_hours }} hours.</p>
   </header>
 
   <h2 class="section-title">Strategies</h2>
@@ -34,6 +35,44 @@
         {% endfor %}
       </tbody>
     </table>
+  </section>
+
+  <h2 class="section-title">One user</h2>
+  <section class="panel">
+    <form method="get" class="form-actions" action="{{ url_for('recommend.admin_page') }}#preview">
+      <label class="note">User
+        <select name="preview">
+          {% for u in app_users %}
+            <option value="{{ u.user_id }}" {% if preview_user and u.user_id == preview_user.user_id %}selected{% endif %}>{{ u.username }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit" class="btn">Preview</button>
+    </form>
+    {% if preview_user %}
+      <h3 id="preview">What {{ preview_user.username }} would see now <span class="note">preview: nothing is generated or marked as shown</span></h3>
+      {% for row in preview %}
+        <h4>{{ row.title }} <span class="note">{{ row.strategy }}</span></h4>
+        <table class="data">
+          <thead><tr><th class="n">#</th><th>Movie</th><th class="n">Score</th><th class="n">Avg &#9733;</th></tr></thead>
+          <tbody>
+            {% for m in row.movies %}
+              <tr><td class="n">{{ m.rank }}</td>
+                <td><a href="{{ url_for('watch.watch_page', movie_id=m.movie_id) }}">{{ m.title }}</a>{% if m.release_year %} ({{ m.release_year }}){% endif %}</td>
+                <td class="n">{{ '%g' | format(m.score) }}</td>
+                <td class="n">{{ '%.2f' | format(m.avg_score) if m.avg_score is not none else '-' }}</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p class="note">No list to show yet. It is generated when {{ preview_user.username }} next opens the site,
+          or regenerate it here.</p>
+      {% endfor %}
+      <form method="post" class="form-actions">
+        <input type="hidden" name="user_id" value="{{ preview_user.user_id }}">
+        <button type="submit" class="btn primary">Regenerate {{ preview_user.username }}'s lists</button>
+      </form>
+    {% endif %}
   </section>
 
   <h2 class="section-title">Regenerate</h2>
