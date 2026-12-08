@@ -5,7 +5,7 @@ from Part 2 query 8, so the ranking happens in SQL:
 
   genre     "Recommended for you": unseen movies in the user's favourite genres
             plus the genres of movies they rated 4.0 or higher, best average first
-            (movies with at least 3 ratings).
+            (movies with at least MIN_RATINGS = 30 ratings; see docs/recommendations.md).
   item_cf   "Because you liked X": for each seed X (the user's most recent movies
             rated 4.0 or higher), other movies the people who liked X also liked,
             ranked by how many of them did.
@@ -30,10 +30,22 @@ query 9) reads the newest list of a strategy, drops rows that became invalid
 since generation, and stamps `shown_at` on the rows it displays, first time only,
 so refreshing the page shows the same list and does not extend the 24-hour window.
 
+When lists are made: when a signed-in user opens `/`, `/home` or the API and their
+newest run is missing or older than STALE_AFTER_HOURS (24), all three strategies are
+regenerated first (`refresh_if_stale`; the staleness is checked again after the lock,
+so parallel page loads regenerate once). Also on "Refresh my recommendations" and from
+the admin page (one user or everyone).
+
+Trending is a weekly chart, so an old popular list must not come back when a new run
+finds nothing trending: the popular row is shown only if its list comes from the user's
+newest run, and serving keeps only movies that someone watched in the last 7 days (this
+also covers a run in which every list came back empty, which stores no rows at all).
+
 Routes:
   POST /recommendations/refresh     the signed-in user regenerates their own lists
   GET  /api/recommendations         the signed-in user's lists as JSON (also stamps shown_at)
-  /admin/recommendations            (admin) status per strategy and "regenerate for every user"
+  /admin/recommendations            (admin) status per strategy, regenerate everyone or one user,
+                                    ?preview=<user_id>: what that user would see (shown_at untouched)
 """
 import time
 from datetime import datetime, timedelta, timezone
@@ -49,7 +61,12 @@ LIST_SIZE = 10
 SEEDS_PER_USER = 3       # "Because you liked X" lists per user
 LIKED = 4.0              # a rating of 4.0 or higher counts as "liked"
 FINISHED = 90            # progress >= 90 means finished
-MIN_RATINGS = 3          # genre list: only movies with at least this many ratings
+# Genre list: only movies with at least this many ratings. With 3 (the Part 2 value) a
+# movie rated 5, 5, 4 outranks The Godfather (4.29 over 195 ratings); 30 keeps the top
+# picks to well-known movies and still leaves ~880 candidates on MovieLens
+# (measurements in docs/recommendations.md). Charts (Part 2 query 5) keep 3.
+MIN_RATINGS = 30
+STALE_AFTER_HOURS = 24   # lists older than this are regenerated when the user next visits
 
 # --- Part 2 query (8): generate the three lists ---------------------------------
 # Exclusions shared by all strategies. %(user_id)s is the user the list is for.
@@ -183,6 +200,10 @@ WHERE  r.user_id  = %(user_id)s
   AND  NOT EXISTS (SELECT 1 FROM view_events ve                  -- finished since generation
                    WHERE ve.user_id = r.user_id AND ve.movie_id = r.movie_id
                      AND ve.progress >= %(finished)s)
+  AND  (r.strategy <> 'popular'                                  -- a trending row must still be
+        OR EXISTS (SELECT 1 FROM view_events t                   -- trending: watched by someone
+                   WHERE t.movie_id = r.movie_id                 -- in the last 7 days
+                     AND t.viewed_at >= UTC_TIMESTAMP() - INTERVAL 7 DAY))
   AND  (r.strategy = 'popular'                                   -- charts are exempt
         OR NOT EXISTS (SELECT 1 FROM recommendations o           -- shown in ANOTHER personal list
                        WHERE o.user_id = r.user_id AND o.movie_id = r.movie_id
@@ -208,7 +229,18 @@ WHERE  r.user_id = %(user_id)s AND r.strategy = 'item_cf'
 GROUP BY r.seed_movie_id, s.title
 ORDER BY first_rec
 """
-HAS_LISTS_SQL = "SELECT EXISTS (SELECT 1 FROM recommendations WHERE user_id = %(user_id)s) AS has"
+# Newest run overall and newest popular list of a user (stale check, trending rule).
+RUNS_SQL = """
+SELECT MAX(generated_at)                                          AS last_run,
+       MAX(CASE WHEN strategy = 'popular' THEN generated_at END)   AS last_popular
+FROM   recommendations WHERE user_id = %(user_id)s
+"""
+STALE_SQL = """
+SELECT COALESCE(MAX(generated_at) < UTC_TIMESTAMP() - INTERVAL %(hours)s HOUR, TRUE) AS stale
+FROM   recommendations WHERE user_id = %(user_id)s
+"""
+USER_SQL = "SELECT user_id, username FROM users WHERE user_id = %(user_id)s AND password_hash <> '!'"
+APP_USERS_SQL = "SELECT user_id, username FROM users WHERE password_hash <> '!' ORDER BY username"
 
 # --- admin status (use case 12) ---------------------------------------------------
 STATUS_SQL = """
@@ -254,13 +286,20 @@ def _run_time(cur, user_id, gen_at=None):
     return gen_at
 
 
-def generate_for_user(conn, user_id, gen_at=None):
+def generate_for_user(conn, user_id, gen_at=None, only_if_stale=False):
     """Append a new genre, popular and item_cf lists for one user, in one transaction.
 
-    Returns {"genre": rows, "popular": rows, "item_cf": rows, "seeds": n}."""
+    With only_if_stale, nothing is generated when (re-checked after the lock) the
+    user's newest run is younger than STALE_AFTER_HOURS. Returns
+    {"genre": rows, "popular": rows, "item_cf": rows, "seeds": n}, or None when skipped."""
     try:
         with conn.cursor() as cur:
             cur.execute(LOCK_USER_SQL, {"user_id": user_id})   # held until the commit below
+            if only_if_stale:
+                cur.execute(STALE_SQL, {"user_id": user_id, "hours": STALE_AFTER_HOURS})
+                if not cur.fetchone()["stale"]:
+                    conn.commit()
+                    return None
             gen_at = _run_time(cur, user_id, gen_at)
             p = _params(user_id, gen_at)
             counts = {"genre": cur.execute(GENRE_SQL, p), "popular": cur.execute(POPULAR_SQL, p), "item_cf": 0}
@@ -296,15 +335,27 @@ def generate_all(conn, gen_at=None, include_imported=False):
     return total
 
 
-def serve(conn, user_id, strategy, seed_movie_id=None):
-    """Rows of the newest list to display now; stamps their shown_at (first time only)."""
+def refresh_if_stale(conn, user_id):
+    """Regenerate all three lists when the user's newest run is missing or older than
+    STALE_AFTER_HOURS. Cheap check first; generate_for_user checks again under the lock."""
+    with conn.cursor() as cur:
+        cur.execute(STALE_SQL, {"user_id": user_id, "hours": STALE_AFTER_HOURS})
+        stale = cur.fetchone()["stale"]
+    conn.commit()
+    return generate_for_user(conn, user_id, only_if_stale=True) if stale else None
+
+
+def serve(conn, user_id, strategy, seed_movie_id=None, stamp=True):
+    """Rows of the newest list to display now; stamps their shown_at (first time only).
+    With stamp=False (admin preview) nothing is written."""
     try:
         with conn.cursor() as cur:
-            cur.execute(LOCK_USER_SQL, {"user_id": user_id})   # held until the commit below
+            if stamp:
+                cur.execute(LOCK_USER_SQL, {"user_id": user_id})   # held until the commit below
             cur.execute(SERVE_SQL, {"user_id": user_id, "strategy": strategy,
                                     "seed_movie_id": seed_movie_id, "finished": FINISHED})
             rows = cur.fetchall()
-            if rows:
+            if rows and stamp:
                 cur.execute(STAMP_SQL, {"rec_ids": tuple(r["rec_id"] for r in rows)})
         conn.commit()
     except Exception:
@@ -316,24 +367,23 @@ def serve(conn, user_id, strategy, seed_movie_id=None):
             for r in rows]
 
 
-def load_rows(user):
-    """The signed-in user's recommendation rows for templates/_movies.html.
-
-    A user without any stored list (e.g. just signed up) gets one generated now.
-    Order matters for the 24-hour rule: the genre list is served first, so a movie
-    it shows is left out of the "Because you liked X" lists."""
-    if user is None:
-        return []
-    conn = db.get_db()
-    user_id = user["user_id"]
+def popular_is_current(conn, user_id):
+    """True when the newest popular list comes from the user's newest run (trending rule)."""
     with conn.cursor() as cur:
-        cur.execute(HAS_LISTS_SQL, {"user_id": user_id})
-        has_lists = cur.fetchone()["has"]
+        cur.execute(RUNS_SQL, {"user_id": user_id})
+        runs = cur.fetchone()
     conn.commit()
-    if not has_lists:
-        generate_for_user(conn, user_id)
+    return runs["last_popular"] is not None and runs["last_popular"] == runs["last_run"]
+
+
+def build_rows(conn, user_id, stamp=True):
+    """The user's recommendation rows (genre, one per "Because you liked X" seed, popular).
+
+    Order matters for the 24-hour rule: the genre list is served first, so a movie
+    it shows is left out of the "Because you liked X" lists. With stamp=False
+    (admin preview) nothing is generated or stamped."""
     rows = []
-    movies = serve(conn, user_id, "genre")
+    movies = serve(conn, user_id, "genre", stamp=stamp)
     if movies:
         rows.append({"key": "for-you", "strategy": "genre", "title": "Recommended for You",
                      "description": "Top-rated movies in your favourite genres and the genres you rate highly.",
@@ -343,19 +393,29 @@ def load_rows(user):
         seeds = cur.fetchall()
     conn.commit()
     for seed in seeds:
-        movies = serve(conn, user_id, "item_cf", seed["seed_movie_id"])
+        movies = serve(conn, user_id, "item_cf", seed["seed_movie_id"], stamp=stamp)
         if movies:
             rows.append({"key": f"because-{seed['seed_movie_id']}", "strategy": "item_cf",
                          "seed_movie_id": seed["seed_movie_id"],
                          "title": f"Because You Liked {seed['title']}",
                          "description": f"Members who liked {seed['title']} also liked these.",
                          "movies": movies})
-    movies = serve(conn, user_id, "popular")
+    movies = serve(conn, user_id, "popular", stamp=stamp) if popular_is_current(conn, user_id) else []
     if movies:
         rows.append({"key": "trending-for-you", "strategy": "popular", "title": "Trending You Haven't Seen",
                      "description": "This week's most-watched movies, minus the ones you've seen.",
                      "movies": movies})
     return rows
+
+
+def load_rows(user):
+    """The signed-in user's rows for templates/_movies.html. Lists that are missing
+    (e.g. a new user) or older than STALE_AFTER_HOURS are regenerated first."""
+    if user is None:
+        return []
+    conn = db.get_db()
+    refresh_if_stale(conn, user["user_id"])
+    return build_rows(conn, user["user_id"])
 
 
 def load_status():
@@ -385,15 +445,44 @@ def recommendations_api():
     return jsonify({"rows": load_rows(user)})
 
 
+def _app_user(conn, raw_id):
+    """{user_id, username} of a user who can sign in, or None."""
+    if not (raw_id or "").isdigit():
+        return None
+    with conn.cursor() as cur:
+        cur.execute(USER_SQL, {"user_id": int(raw_id)})
+        user = cur.fetchone()
+    conn.commit()
+    return user
+
+
 @bp.route("/admin/recommendations", methods=["GET", "POST"])
 @admin_required
 def admin_page():
+    conn = db.get_db()
     if request.method == "POST":
-        summary = generate_all(db.get_db(), include_imported=request.form.get("include_imported") == "1")
+        if request.form.get("user_id"):                       # one user
+            target = _app_user(conn, request.form.get("user_id"))
+            if target is None:
+                flash("Pick a user who can sign in.", "error")
+                return redirect(url_for("recommend.admin_page"))
+            counts = generate_for_user(conn, target["user_id"])
+            flash(f"Regenerated the lists of {target['username']}: {counts['genre']} genre rows, "
+                  f"{counts['item_cf']} item-to-item rows ({counts['seeds']} seeds), "
+                  f"{counts['popular']} popular rows.", "success")
+            return redirect(url_for("recommend.admin_page", preview=target["user_id"]) + "#preview")
+        summary = generate_all(conn, include_imported=request.form.get("include_imported") == "1")
         flash(f"Regenerated the lists of {summary['users']} users in {summary['seconds']} s: "
               f"{summary['genre']} genre rows, {summary['item_cf']} item-to-item rows, "
               f"{summary['popular']} popular rows.", "success")
         return redirect(url_for("recommend.admin_page"))
     status, users = load_status()
+    with conn.cursor() as cur:
+        cur.execute(APP_USERS_SQL)
+        app_users = cur.fetchall()
+    conn.commit()
+    preview_user = _app_user(conn, request.args.get("preview"))
+    preview = build_rows(conn, preview_user["user_id"], stamp=False) if preview_user else None
     return render_template("admin/recommendations.html", status=status, users=users, list_size=LIST_SIZE,
-                           seeds=SEEDS_PER_USER, liked=LIKED, min_ratings=MIN_RATINGS)
+                           seeds=SEEDS_PER_USER, liked=LIKED, min_ratings=MIN_RATINGS, app_users=app_users,
+                           preview_user=preview_user, preview=preview, stale_hours=STALE_AFTER_HOURS)

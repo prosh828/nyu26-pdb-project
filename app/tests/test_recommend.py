@@ -11,6 +11,7 @@ Fixture (on top of WatchTestCase's users admin, alice, legacy, ml_user_1):
 """
 import threading
 from datetime import datetime, timedelta
+from unittest import mock
 
 from recco import db, recommend
 from tests import support
@@ -20,8 +21,15 @@ GEN = datetime(2026, 12, 1, 12, 0, 0)
 
 
 class RecommendTestCase(WatchTestCase):
+    # The fixture has 2-4 ratings per movie, so these tests run the genre list with the
+    # Part 2 threshold of 3. The production threshold (30) is tested in ThresholdTest.
+    MIN_RATINGS = 3
+
     def setUp(self):
         super().setUp()
+        patcher = mock.patch.object(recommend, "MIN_RATINGS", self.MIN_RATINGS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         support.execute_checked(self.conn, "DELETE FROM recommendations")
         support.execute_checked(self.conn, """
             INSERT INTO movies (movie_id, title, release_year) VALUES
@@ -261,6 +269,153 @@ class AdminRegenerateTest(RecommendTestCase):
                                       WHERE user_id = %(u)s AND strategy = 'genre'""",
                                    {"u": self.ids["alice"]})[0]["n"], 3)
 
+
+
+class ThresholdTest(RecommendTestCase):
+    """Genre picks need MIN_RATINGS = 30 ratings (docs/recommendations.md)."""
+    MIN_RATINGS = 30
+
+    def test_production_threshold_is_30(self):
+        self.assertEqual(recommend.MIN_RATINGS, 30)
+        self.generate()
+        self.assertEqual(list(self.stored("genre")), [])            # every fixture movie has < 30 ratings
+
+    def test_movie_with_30_ratings_qualifies(self):
+        for i in range(30):
+            support.execute_checked(self.conn, """
+                INSERT INTO users (username, email, password_hash) VALUES (%(n)s, %(e)s, '!')""",
+                {"n": f"rater{i}", "e": f"rater{i}@movielens.invalid"})
+            support.execute_checked(self.conn, """
+                INSERT INTO ratings (user_id, movie_id, score) VALUES (LAST_INSERT_ID(), 16, 4.0)""")
+        self.conn.commit()
+        self.generate()                                             # 16: 33 ratings; 12, 13: 3 each
+        self.assertEqual([r["movie_id"] for r in self.stored("genre")], [16])
+
+
+class AutoRegenerateTest(RecommendTestCase):
+    """Lists older than STALE_AFTER_HOURS are regenerated on the next visit (all three strategies)."""
+
+    def runs(self, strategy=None):
+        sql = "SELECT COUNT(DISTINCT generated_at) AS n FROM recommendations WHERE user_id = %(u)s"
+        if strategy:
+            sql += " AND strategy = %(s)s"
+        return self.rows(sql, {"u": self.ids["alice"], "s": strategy})[0]["n"]
+
+    def age_lists(self, hours):
+        support.execute_checked(self.conn, "UPDATE recommendations SET generated_at = generated_at - INTERVAL %(h)s HOUR",
+                                {"h": hours})
+        self.conn.commit()
+
+    def test_fresh_lists_are_reused(self):
+        self.login()
+        first = self.rows_api()
+        self.age_lists(23)
+        self.assertEqual(self.rows_api(), first)
+        self.assertEqual(self.runs(), 1)
+
+    def test_lists_older_than_24_hours_are_regenerated_including_item_cf(self):
+        self.login()
+        self.rows_api()
+        self.age_lists(25)
+        support.execute_checked(self.conn, "UPDATE recommendations SET shown_at = NULL")   # 24-hour rule passed too
+        self.conn.commit()
+        rows = self.rows_api()
+        self.assertEqual((self.runs("genre"), self.runs("item_cf")), (2, 2))
+        newest = self.rows("""SELECT strategy, MAX(generated_at) AS g FROM recommendations
+                              WHERE user_id = %(u)s GROUP BY strategy""", {"u": self.ids["alice"]})
+        self.assertEqual(len({r["g"] for r in newest}), 1)              # genre and item_cf from the same new run
+        self.assertEqual(rows["for-you"], [13, 12, 16])
+
+    def test_concurrent_visits_regenerate_once(self):
+        with self.app.app_context():
+            recommend.generate_for_user(db.get_db(), self.ids["alice"], GEN)     # a week old
+        uid, done = self.ids["alice"], []
+        ConcurrencyTest.run_parallel(self, *(lambda conn: done.append(recommend.refresh_if_stale(conn, uid))
+                                             for _ in range(4)))
+        self.assertEqual(self.runs(), 2)                                # the old run + exactly one new one
+        self.assertEqual(sum(r is not None for r in done), 1)
+
+    def test_empty_results(self):
+        """A user with no candidate at all gets no rows and no error."""
+        support.execute_checked(self.conn, "DELETE FROM ratings")
+        support.execute_checked(self.conn, "DELETE FROM user_genres")
+        self.conn.commit()
+        self.login()
+        self.assertEqual(self.rows_api(), {})
+        self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM recommendations")[0]["n"], 0)
+        self.assertIn("No recommendations yet", self.client.get("/home").get_data(as_text=True))
+
+
+class TrendingRuleTest(RecommendTestCase):
+    """A new run with nothing trending hides the older trending list."""
+
+    def setUp(self):
+        super().setUp()
+        support.execute_checked(self.conn, """
+            INSERT INTO view_events (user_id, movie_id, progress, viewed_at) VALUES
+              (%(admin)s, 15, 10, UTC_TIMESTAMP()), (%(legacy)s, 15, 10, UTC_TIMESTAMP())""", self.ids)
+        self.conn.commit()
+
+    def test_old_trending_is_not_shown_after_an_empty_trending_run(self):
+        self.login()
+        self.assertEqual(self.rows_api()["trending-for-you"], [15])
+        support.execute_checked(self.conn, "DELETE FROM view_events")      # nobody watched anything this week
+        self.conn.commit()
+        self.client.post("/recommendations/refresh")
+        rows = self.rows_api()
+        self.assertNotIn("trending-for-you", rows)
+        self.assertIn("for-you", rows)                                   # the other lists are unaffected
+        self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM recommendations WHERE strategy = 'popular'")[0]["n"], 1)
+
+    def test_new_trending_list_replaces_the_old_one(self):
+        self.login()
+        self.rows_api()
+        support.execute_checked(self.conn, """
+            INSERT INTO view_events (user_id, movie_id, progress, viewed_at) VALUES
+              (%(admin)s, 17, 10, UTC_TIMESTAMP()), (%(legacy)s, 17, 10, UTC_TIMESTAMP()),
+              (%(ml_user_1)s, 17, 10, UTC_TIMESTAMP())""", self.ids)
+        self.conn.commit()
+        self.client.post("/recommendations/refresh")
+        self.assertEqual(self.rows_api()["trending-for-you"], [17, 15])
+
+
+class AdminPreviewTest(RecommendTestCase):
+    def setUp(self):
+        super().setUp()
+        self.admin = self.app.test_client()
+        self.login("admin", "adminpass", client=self.admin)
+
+    def test_preview_does_not_generate_or_stamp(self):
+        html = self.admin.get(f"/admin/recommendations?preview={self.ids['alice']}").get_data(as_text=True)
+        self.assertIn("What alice would see now", html)
+        self.assertIn("No list to show yet", html)
+        self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM recommendations")[0]["n"], 0)
+        self.generate(gen_at=None)
+        html = self.admin.get(f"/admin/recommendations?preview={self.ids['alice']}").get_data(as_text=True)
+        for needle in ("Recommended for You", "Because You Liked Seed Space", "Space Three"):
+            self.assertIn(needle, html)
+        self.assertEqual(self.rows("SELECT COUNT(*) AS n FROM recommendations WHERE shown_at IS NOT NULL")[0]["n"], 0)
+        self.login()                                                    # alice then sees the same first list
+        self.assertEqual(self.rows_api()["for-you"], [13, 12, 16])
+
+    def test_preview_only_for_users_who_can_sign_in(self):
+        html = self.admin.get(f"/admin/recommendations?preview={self.ids['ml_user_1']}").get_data(as_text=True)
+        self.assertNotIn("would see now", html)
+        self.assertNotIn("ml_user_1", html)
+        self.assertEqual(self.admin.get("/admin/recommendations?preview=abc").status_code, 200)
+
+    def test_regenerate_one_user(self):
+        resp = self.admin.post("/admin/recommendations", data={"user_id": str(self.ids["alice"])})
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn(f"preview={self.ids['alice']}", resp.headers["Location"])
+        users = self.rows("SELECT DISTINCT user_id FROM recommendations")
+        self.assertEqual([r["user_id"] for r in users], [self.ids["alice"]])
+        resp = self.admin.post("/admin/recommendations", data={"user_id": str(self.ids["ml_user_1"])},
+                               follow_redirects=True)
+        self.assertIn("Pick a user who can sign in", resp.get_data(as_text=True))
+        self.login()
+        self.assertEqual(self.client.post("/admin/recommendations", data={"user_id": str(self.ids["alice"])}).status_code,
+                         403)
 
 if __name__ == "__main__":
     import unittest
