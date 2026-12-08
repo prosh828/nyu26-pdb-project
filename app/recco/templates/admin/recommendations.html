@@ -1,0 +1,51 @@
+{# Use case 12: status of the stored lists and "regenerate for every user". #}
+{% extends "admin/_layout.html" %}
+{% block title %}Recommendations - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head">
+    <h1>Recommendations</h1>
+    <p>Every user has three kinds of stored, ranked lists. Regenerating appends a new list per user and
+      strategy; the newest one is what users see.</p>
+  </header>
+
+  <h2 class="section-title">Strategies</h2>
+  <section class="panel">
+    <table class="data">
+      <thead><tr><th>Strategy</th><th>How it is ranked (in SQL)</th><th class="n">Users</th><th class="n">Lists</th>
+        <th class="n">Rows</th><th class="n">Rows shown</th><th>Last generated (UTC)</th></tr></thead>
+      <tbody>
+        {% set rules = {
+          'genre': 'Unseen movies in the user\'s favourite genres and the genres of movies they rated ' ~ liked ~ ' or higher; best average first (at least ' ~ min_ratings ~ ' ratings). 24-hour rule applies.',
+          'item_cf': '"Because you liked X" for the user\'s ' ~ seeds ~ ' most recent liked movies: movies the same fans also rated ' ~ liked ~ '+, most co-raters first. 24-hour rule applies.',
+          'popular': 'This week\'s most-watched movies (distinct viewers), minus what the user has seen. A chart: no 24-hour rule.'} %}
+        {% set by_strategy = {} %}
+        {% for s in status %}{% set _ = by_strategy.update({s.strategy: s}) %}{% endfor %}
+        {% for key in ('genre', 'item_cf', 'popular') %}
+          {% set s = by_strategy.get(key) %}
+          <tr>
+            <td><strong>{{ key }}</strong></td>
+            <td class="note">{{ rules[key] }}</td>
+            <td class="n">{{ s.users if s else 0 }}</td>
+            <td class="n">{{ s.lists if s else 0 }}</td>
+            <td class="n">{{ s.rows_stored if s else 0 }}</td>
+            <td class="n">{{ s.rows_shown if s else 0 }}</td>
+            <td>{{ s.last_generated if s else 'never' }}</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+
+  <h2 class="section-title">Regenerate</h2>
+  <section class="panel">
+    <p class="note">Recomputes all three strategies (up to {{ list_size }} movies per list) for every user who can
+      sign in ({{ users.can_sign_in }} of {{ users.all }} users) and stores each result as a new ranked list. Each
+      user is committed separately. Imported MovieLens raters cannot sign in, so their lists are never shown;
+      include them only if you need their lists too (on the full data this takes a few minutes).</p>
+    <form method="post" class="form-actions">
+      <label class="note"><input type="checkbox" name="include_imported" value="1"> Also the
+        {{ users.all - users.can_sign_in }} imported MovieLens raters</label>
+      <button type="submit" class="btn primary">Regenerate for every user</button>
+    </form>
+  </section>
+{% endblock %}

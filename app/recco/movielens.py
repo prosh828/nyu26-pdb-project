@@ -29,6 +29,9 @@ URL = "https://files.grouplens.org/datasets/movielens/ml-latest-small.zip"
 MD5 = "31a303aabbc519bd33d025e44d6c2570"
 CSV_FILES = ("movies.csv", "links.csv", "ratings.csv")
 SQL_PATH = Path(os.environ.get("MOVIELENS_SQL", "/import/movielens.sql"))
+if not SQL_PATH.exists():   # running from a repo checkout (e.g. tests on the host)
+    _repo_sql = Path(__file__).resolve().parents[2] / "db" / "import" / "movielens.sql"
+    SQL_PATH = _repo_sql if _repo_sql.exists() else SQL_PATH
 DATA_DIR = Path(os.environ.get("MOVIELENS_DATA_DIR", "/data"))      # host data/, read-only
 CACHE_DIR = Path(os.environ.get("MOVIELENS_CACHE_DIR", "/cache"))   # docker volume
 # Every imported rater gets an e-mail in this reserved domain.
@@ -128,6 +131,14 @@ def _counts(conn) -> str:
             " (SELECT COUNT(*) FROM ratings) AS ratings"
         )
         return ", ".join(f"{k} {v}" for k, v in cur.fetchone().items())
+
+
+def already_imported(conn) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("SELECT EXISTS (SELECT 1 FROM users WHERE email LIKE %s) AS done", (MARKER,))
+        done = bool(cur.fetchone()["done"])
+    conn.commit()
+    return done
 
 
 @click.command("import-movielens")

@@ -64,6 +64,50 @@ def lookup(session: requests.Session, tmdb_id: int):
     return None, None
 
 
+def fill_posters(conn, key, limit=None, echo=click.echo):
+    """Look up movies without a poster_url on TMDB and store what is found.
+
+    Returns {"looked_up": n, "found": n, "no_poster": n}. Raises InvalidKey if TMDB
+    rejects the key. Used by `flask fetch-posters` and the admin data page."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT movie_id, tmdb_id FROM movies "
+            "WHERE poster_url IS NULL AND tmdb_id IS NOT NULL ORDER BY movie_id"
+            + (" LIMIT %s" % int(limit) if limit else "")
+        )
+        todo = cur.fetchall()
+    conn.commit()
+    if not todo:
+        echo("all movies with a tmdb_id already have a poster_url")
+        return {"looked_up": 0, "found": 0, "no_poster": 0}
+    echo(f"looking up {len(todo)} movies on TMDB ({WORKERS} parallel requests) ...")
+    session = _session(key)
+    found = no_poster = 0
+    started = time.monotonic()
+    with ThreadPoolExecutor(WORKERS) as pool:
+        for start in range(0, len(todo), BATCH):
+            chunk = todo[start:start + BATCH]
+            results = list(pool.map(lambda m: lookup(session, m["tmdb_id"]), chunk))
+            with conn.cursor() as cur:
+                for movie, (poster_url, runtime) in zip(chunk, results):
+                    if poster_url is None:
+                        no_poster += 1
+                    else:
+                        found += 1
+                    # Write only empty columns: never overwrite curated data.
+                    cur.execute(
+                        "UPDATE movies SET poster_url = COALESCE(poster_url, %s),"
+                        " runtime = COALESCE(runtime, %s) WHERE movie_id = %s",
+                        (poster_url, runtime, movie["movie_id"]),
+                    )
+            conn.commit()
+            done = start + len(chunk)
+            if done % 1000 < BATCH or done == len(todo):
+                echo(f"  {done}/{len(todo)} ({time.monotonic() - started:.0f}s)")
+    echo(f"done: {found} posters saved, {no_poster} movies without a poster on TMDB")
+    return {"looked_up": len(todo), "found": found, "no_poster": no_poster}
+
+
 @click.command("fetch-posters")
 @click.option("--limit", type=int, default=None, help="Look up at most this many movies.")
 def fetch_posters_command(limit):
@@ -74,43 +118,8 @@ def fetch_posters_command(limit):
         return
     conn = db.connect()
     try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT movie_id, tmdb_id FROM movies "
-                "WHERE poster_url IS NULL AND tmdb_id IS NOT NULL ORDER BY movie_id"
-                + (" LIMIT %s" % int(limit) if limit else "")
-            )
-            todo = cur.fetchall()
-        if not todo:
-            click.echo("all movies with a tmdb_id already have a poster_url")
-            return
-        click.echo(f"looking up {len(todo)} movies on TMDB ({WORKERS} parallel requests) ...")
-        session = _session(key)
-        found = no_poster = 0
-        started = time.monotonic()
-        with ThreadPoolExecutor(WORKERS) as pool:
-            for start in range(0, len(todo), BATCH):
-                chunk = todo[start:start + BATCH]
-                try:
-                    results = list(pool.map(lambda m: lookup(session, m["tmdb_id"]), chunk))
-                except InvalidKey as exc:
-                    raise click.ClickException(f"TMDB rejected the API key: {exc}")
-                with conn.cursor() as cur:
-                    for movie, (poster_url, runtime) in zip(chunk, results):
-                        if poster_url is None:
-                            no_poster += 1
-                        else:
-                            found += 1
-                        # Write only empty columns: never overwrite curated data.
-                        cur.execute(
-                            "UPDATE movies SET poster_url = COALESCE(poster_url, %s),"
-                            " runtime = COALESCE(runtime, %s) WHERE movie_id = %s",
-                            (poster_url, runtime, movie["movie_id"]),
-                        )
-                conn.commit()
-                done = start + len(chunk)
-                if done % 1000 < BATCH or done == len(todo):
-                    click.echo(f"  {done}/{len(todo)} ({time.monotonic() - started:.0f}s)")
-        click.echo(f"done: {found} posters saved, {no_poster} movies without a poster on TMDB")
+        fill_posters(conn, key, limit)
+    except InvalidKey as exc:
+        raise click.ClickException(f"TMDB rejected the API key: {exc}")
     finally:
         conn.close()

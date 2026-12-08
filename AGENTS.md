@@ -30,14 +30,21 @@ app/                     Flask app (Dockerfile, requirements.txt, recco/ package
   recco/tmdb.py          `flask fetch-posters`: fill movies.poster_url / runtime from TMDB
   recco/auth.py          /register, /login, /logout + `login_required` / `admin_required` / `load_current_user`
   recco/pages.py         /home (any signed-in user) and /admin (admin only) overview
-  recco/admin.py         admin sub-menu pages (`SECTIONS`): /admin/stats (+ `GET /api/admin/stats`) and the
-                         placeholder pages /admin/catalog, /admin/data, /admin/recommendations
+  recco/admin.py         admin sub-menu (`SECTIONS`) and /admin/stats (+ `GET /api/admin/stats`), incl. most-rated movies
+  recco/catalog.py       use case 10: /admin/catalog movies + genre tags (add/edit/delete; role check inside the SQL)
+  recco/data.py          use case 11: /admin/data MovieLens CSV upload/import (same script as the loader) + TMDB posters
+  recco/recommend.py     use cases 8 + 12: generate (Part 2 query 8) and serve (query 9) the stored genre / item_cf /
+                         popular lists; rows on `/` and `/home`, POST /recommendations/refresh, GET /api/recommendations,
+                         /admin/recommendations (regenerate for every user who can sign in)
   recco/templates/admin/ admin pages; `_layout.html` draws the sub-menu (+ static/admin.css, static/admin-charts.js)
   recco/templates/       Jinja pages; `base.html` holds the role-aware navigation
   recco/movies.py        `GET /api/movies` JSON API (title search + pagination, incl. poster_url); its SQL lives here
   recco/browse.py        public landing page `/` rows + `GET /api/collections`; rows are the COLLECTIONS list;
                          Continue Watching row (query (3)) for `/` and `/home` + `GET /api/continue-watching`
-  recco/search.py        title search: `/search` page, `/search/results` (live-update HTML fragment), `GET /api/search`
+                         use case 9: Trending This Week (query (4)) on `/` + `GET /api/trending`;
+                         top rated per genre (query (5)) on `/top-rated` + `GET /api/top-rated`
+  recco/search.py        title search (+ genre, minimum rating, release-year range filters): `/search` page,
+                         `/search/results` (live-update HTML fragment), `GET /api/search`
   recco/watch.py         watch page `/movies/<id>` (simulated player) + movie / reviews / rating / progress JSON API
   recco/lists.py         watchlist + hidden movies JSON API (`/api/watchlist`, `/api/hidden`); `my_list_ids()` Jinja global
   recco/templates/_movies.html  shared `movie_row` carousel macro (+ static/carousel.css, static/carousel.js)

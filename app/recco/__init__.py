@@ -3,12 +3,14 @@ import os
 import click
 from flask import Flask, render_template
 from werkzeug.security import generate_password_hash
-from . import admin, auth, browse, db, lists, movielens, movies, pages, search, tmdb, watch
+from . import (admin, auth, browse, catalog, data, db, lists, movielens, movies, pages, recommend,
+               search, tmdb, watch)
 
 
 def create_app():
     app = Flask(__name__)
     app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", "dev")
+    app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024   # admin CSV upload (ratings.csv is ~2.5 MB)
     db.init_app(app)
     app.cli.add_command(movielens.import_movielens_command)
     app.cli.add_command(tmdb.fetch_posters_command)
@@ -28,7 +30,8 @@ def create_app():
     app.register_blueprint(search.bp)
     app.register_blueprint(watch.bp)
     app.register_blueprint(lists.bp)
-    app.register_blueprint(admin.bp)
+    app.register_blueprint(recommend.bp)
+    app.register_blueprint(admin.bp)     # also carries the catalogue and data routes (catalog.py, data.py)
     app.jinja_env.globals["admin_sections"] = admin.SECTIONS      # admin sub-menu
     app.jinja_env.globals["my_list_ids"] = lists.my_list_ids   # used by the movie_row macro
 
@@ -37,7 +40,16 @@ def create_app():
         """Public landing page: Netflix-style movie rows (see recco/browse.py)."""
         user = auth.load_current_user()
         return render_template("index.html", collections=browse.load_collections(user),
-                               continue_row=browse.load_continue_watching(user))
+                               continue_row=browse.load_continue_watching(user),
+                               recommendation_rows=recommend.load_rows(user),
+                               trending_row=browse.load_trending(user))
+
+    @app.route("/top-rated")
+    def top_rated():
+        """Use case 9: the top-rated movies of every genre, one row per genre."""
+        return render_template("top_rated.html",
+                               rows=browse.load_top_rated_by_genre(auth.load_current_user()),
+                               min_ratings=browse.TOP_RATED_MIN_RATINGS)
 
     @app.route("/health")
     def health():

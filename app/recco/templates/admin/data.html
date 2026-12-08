@@ -1,0 +1,57 @@
+{# Use case 11: load MovieLens and fill poster links. #}
+{% extends "admin/_layout.html" %}
+{% block title %}Data loading - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head">
+    <h1>Data loading</h1>
+    <p>Import the MovieLens CSV files into movies, genres and ratings, then add poster links from TMDB.</p>
+  </header>
+
+  <h2 class="section-title">What is loaded now</h2>
+  <section class="tiles">
+    <div class="tile"><p class="tile-label">Movies</p><p class="tile-value">{{ status.movies }}</p>
+      <p class="tile-note">{{ status.movie_genres }} genre tags</p></div>
+    <div class="tile"><p class="tile-label">Genres</p><p class="tile-value">{{ status.genres }}</p></div>
+    <div class="tile"><p class="tile-label">Ratings</p><p class="tile-value">{{ status.ratings }}</p></div>
+    <div class="tile"><p class="tile-label">Users</p><p class="tile-value">{{ status.users }}</p>
+      <p class="tile-note">{{ status.movielens_users }} imported MovieLens raters (cannot log in)</p></div>
+    <div class="tile"><p class="tile-label">Posters</p><p class="tile-value">{{ status.with_poster }}</p>
+      <p class="tile-note">{{ status.poster_todo }} movies with a TMDB id still without a poster</p></div>
+    <div class="tile"><p class="tile-label">MovieLens</p><p class="tile-value">{{ 'Imported' if status.imported else 'Not yet' }}</p></div>
+  </section>
+
+  <h2 class="section-title">1. Import MovieLens <span>ml-latest-small, original half-star ratings, one transaction</span></h2>
+  <section class="panel">
+    {% if status.imported %}
+      <p class="note">MovieLens is already imported in this database (its raters are users 1000 + N), so a second
+        import is refused. Reset the database volume to import again.</p>
+    {% else %}
+      <form class="data-form" method="post" action="{{ url_for('admin.data_import') }}" enctype="multipart/form-data">
+        <p class="note">Upload the three files from the MovieLens zip, or leave them empty to use the CSVs in the
+          project's <code>data/</code> folder (downloaded from GroupLens if missing).</p>
+        <div class="row-fields movie-form">
+          {% for name, header in headers.items() %}
+            <label>{{ name }} <input type="file" name="{{ name.split('.')[0] }}" accept=".csv,text/csv">
+              <span class="note">first line: <code>{{ header }}</code></span></label>
+          {% endfor %}
+        </div>
+        <div class="form-actions"><button type="submit" class="btn primary">Import</button></div>
+      </form>
+    {% endif %}
+  </section>
+
+  <h2 class="section-title">2. Poster links <span>stores the TMDB image URL only, never the image</span></h2>
+  <section class="panel">
+    {% if not status.tmdb_key %}
+      <p class="note">TMDB_API_KEY is not set in <code>env/.env</code>, so posters cannot be looked up.</p>
+    {% elif not status.poster_todo %}
+      <p class="note">Every movie with a TMDB id already has a poster link.</p>
+    {% else %}
+      <form class="inline" method="post" action="{{ url_for('admin.data_posters') }}">
+        <label class="note">Look up at most
+          <input type="text" inputmode="numeric" name="limit" value="{{ batch_default }}" size="5"> movies (max {{ batch_max }})</label>
+        <button type="submit" class="btn primary">Fill posters</button>
+      </form>
+    {% endif %}
+  </section>
+{% endblock %}

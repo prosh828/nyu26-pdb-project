@@ -12,8 +12,8 @@ Ranking (see `search()`):
    filled with the highest-rated movies of the same genre: the genre filter if
    one is chosen, otherwise the genres of the best match.
 
-The genre / minimum-average-rating filters apply to both the matches and the
-fill. A signed-in user's hidden movies are left out of the fill. Everything is read-only.
+The genre / minimum-average-rating / release-year filters apply to both the
+matches and the fill. A signed-in user's hidden movies are left out of the fill. Everything is read-only.
 """
 import math
 import unicodedata
@@ -33,11 +33,16 @@ MAX_QUERY_LENGTH = 50
 RATING_OPTIONS = (3.0, 3.5, 4.0, 4.5)   # "average rating at least ..." choices
 FILL_MIN_RATINGS = 20    # fill movies need this many ratings to count as "highly rated"
 LIKE_ESCAPE = "!"
+YEAR_MIN, YEAR_MAX = 1870, 2100   # same range as the movies_year_chk CHECK constraint
 
 STATS_COLUMNS = """m.movie_id, m.title, m.release_year, m.poster_url,
        COUNT(r.user_id) AS rating_count, AVG(r.score) AS avg_score"""
 GENRE_FILTER = "\n  AND EXISTS (SELECT 1 FROM movie_genres mg WHERE mg.movie_id = m.movie_id AND mg.genre_id IN %(genre_ids)s)"
 EXCLUDE_FILTER = "\n  AND m.movie_id NOT IN %(exclude)s"
+# Release-year range (use case 2). Either end may be open (NULL).
+YEAR_FILTER = """
+  AND (%(year_from)s IS NULL OR m.release_year >= %(year_from)s)
+  AND (%(year_to)s   IS NULL OR m.release_year <= %(year_to)s)"""
 
 # {title_filter}: "(m.title LIKE %(p0)s ESCAPE '!' OR ...)", built from the
 # query's substrings; every value is a bound parameter.
@@ -45,7 +50,7 @@ CANDIDATES_SQL = """
 SELECT """ + STATS_COLUMNS + """
 FROM movies m
 LEFT JOIN ratings r ON r.movie_id = m.movie_id
-WHERE {title_filter}{genre_filter}
+WHERE {title_filter}{genre_filter}{year_filter}
 GROUP BY m.movie_id, m.title, m.release_year, m.poster_url
 HAVING %(min_rating)s IS NULL OR AVG(r.score) >= %(min_rating)s
 """
@@ -54,7 +59,7 @@ FILL_SQL = """
 SELECT """ + STATS_COLUMNS + """
 FROM movies m
 JOIN ratings r ON r.movie_id = m.movie_id
-WHERE 1 = 1{genre_filter}{exclude_filter}{hidden_filter}
+WHERE 1 = 1{genre_filter}{year_filter}{exclude_filter}{hidden_filter}
 GROUP BY m.movie_id, m.title, m.release_year, m.poster_url
 HAVING COUNT(r.user_id) >= %(fill_min_ratings)s
    AND (%(min_rating)s IS NULL OR AVG(r.score) >= %(min_rating)s)
@@ -112,7 +117,7 @@ def _movie(row, overlap_len=None):
 
 
 # --- search -----------------------------------------------------------------
-def search(cur, q, genre_id=None, min_rating=None, user_id=None):
+def search(cur, q, genre_id=None, min_rating=None, user_id=None, year_from=None, year_to=None):
     """{"matches": [...], "fill": [...], "fill_genres": [...]}, at most MAX_RESULTS movies."""
     nq = normalize(q)[:MAX_QUERY_LENGTH]
     need = required_overlap(nq)
@@ -125,7 +130,12 @@ def search(cur, q, genre_id=None, min_rating=None, user_id=None):
     genre_filter = ""
     if genre_id is not None:
         genre_filter, params["genre_ids"] = GENRE_FILTER, (genre_id,)
-    cur.execute(CANDIDATES_SQL.format(title_filter=title_filter, genre_filter=genre_filter), params)
+    year_filter = ""
+    if year_from is not None or year_to is not None:
+        year_filter = YEAR_FILTER
+        params.update(year_from=year_from, year_to=year_to)
+    cur.execute(CANDIDATES_SQL.format(title_filter=title_filter, genre_filter=genre_filter,
+                                      year_filter=year_filter), params)
 
     scored = []
     for row in cur.fetchall():
@@ -157,13 +167,32 @@ def search(cur, q, genre_id=None, min_rating=None, user_id=None):
         hfilter = ""
         if user_id is not None:
             hfilter, fparams["user_id"] = HIDDEN_FILTER, user_id
-        cur.execute(FILL_SQL.format(genre_filter=gfilter, exclude_filter=efilter, hidden_filter=hfilter),
-                    fparams)
+        if year_filter:
+            fparams.update(year_from=year_from, year_to=year_to)
+        cur.execute(FILL_SQL.format(genre_filter=gfilter, year_filter=year_filter,
+                                    exclude_filter=efilter, hidden_filter=hfilter), fparams)
         fill = [_movie(row) for row in cur.fetchall()]
     return {"matches": matches, "fill": fill, "fill_genres": [g["name"] for g in fill_genres]}
 
 
 # --- request handling -------------------------------------------------------
+def parse_year(value):
+    """A release year from the query string, or None when it is empty or out of range."""
+    value = (value or "").strip()
+    if not value.isdigit():
+        return None
+    year = int(value)
+    return year if YEAR_MIN <= year <= YEAR_MAX else None
+
+
+def _years():
+    """(year_from, year_to) from the query string; a reversed range is swapped."""
+    year_from, year_to = parse_year(request.args.get("year_from")), parse_year(request.args.get("year_to"))
+    if year_from is not None and year_to is not None and year_from > year_to:
+        year_from, year_to = year_to, year_from
+    return year_from, year_to
+
+
 def _params(cur):
     """(q, genre_id, min_rating, genres) from the query string; bad values are ignored."""
     q = " ".join(request.args.get("q", "").split())[:MAX_QUERY_LENGTH]
@@ -202,10 +231,13 @@ def _rows(q, result):
 def _run():
     with db.get_db().cursor() as cur:
         q, genre_id, min_rating, genres = _params(cur)
+        year_from, year_to = _years()
         user = load_current_user()
-        result = (search(cur, q, genre_id, min_rating, user["user_id"] if user else None)
+        result = (search(cur, q, genre_id, min_rating, user["user_id"] if user else None,
+                         year_from, year_to)
                   if len(q) >= MIN_QUERY_LENGTH else None)
     return {"q": q, "genre_id": genre_id, "min_rating": min_rating, "genres": genres,
+            "year_from": year_from, "year_to": year_to,
             "result": result, "rows": _rows(q, result) if result else []}
 
 
@@ -213,7 +245,7 @@ def _run():
 def search_page():
     ctx = _run()
     return render_template("search.html", rating_options=RATING_OPTIONS,
-                           min_query_length=MIN_QUERY_LENGTH, **ctx)
+                           min_query_length=MIN_QUERY_LENGTH, year_min=YEAR_MIN, year_max=YEAR_MAX, **ctx)
 
 
 @bp.route("/search/results")
@@ -226,5 +258,6 @@ def search_results():
 def search_api():
     ctx = _run()
     result = ctx["result"] or {"matches": [], "fill": [], "fill_genres": []}
-    return jsonify({"query": {"q": ctx["q"], "genre": ctx["genre_id"], "min_rating": ctx["min_rating"]},
+    return jsonify({"query": {"q": ctx["q"], "genre": ctx["genre_id"], "min_rating": ctx["min_rating"],
+                              "year_from": ctx["year_from"], "year_to": ctx["year_to"]},
                     **result})

@@ -1,0 +1,36 @@
+{# Use case 10: add or edit a movie and its genre tags. #}
+{% extends "admin/_layout.html" %}
+{% block title %}{{ 'Add movie' if mode == 'new' else 'Edit movie' }} - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head">
+    <p><a href="{{ url_for('admin.catalog') }}">&larr; Catalogue</a></p>
+    <h1>{{ 'Add a movie' if mode == 'new' else 'Edit movie #' ~ movie_id }}</h1>
+  </header>
+
+  {% if errors %}
+    <div class="flash error" role="alert"><ul>{% for e in errors %}<li>{{ e }}</li>{% endfor %}</ul></div>
+  {% endif %}
+
+  <form class="panel movie-form" method="post">
+    <label>Title <input type="text" name="title" value="{{ movie.title or '' }}" maxlength="255" required></label>
+    <div class="row-fields">
+      <label>Release year <input type="number" name="release_year" min="{{ year_min }}" max="{{ year_max }}" value="{{ movie.release_year or '' }}"></label>
+      <label>Runtime (minutes) <input type="number" name="runtime" min="1" value="{{ movie.runtime or '' }}"></label>
+      <label>TMDB id <input type="number" name="tmdb_id" min="1" value="{{ movie.tmdb_id or '' }}"></label>
+    </div>
+    <label>Poster link <input type="url" name="poster_url" maxlength="500" value="{{ movie.poster_url or '' }}" placeholder="https://image.tmdb.org/t/p/w342/..."></label>
+    <fieldset>
+      <legend>Genres</legend>
+      {% for g in genres %}
+        <label class="check"><input type="checkbox" name="genre_ids" value="{{ g.genre_id }}" {% if g.genre_id in selected %}checked{% endif %}> {{ g.name }}</label>
+      {% endfor %}
+    </fieldset>
+    <div class="form-actions">
+      <button type="submit" class="btn primary">{{ 'Add movie' if mode == 'new' else 'Save changes' }}</button>
+      {% if mode == 'edit' %}
+        <a href="{{ url_for('watch.watch_page', movie_id=movie_id) }}">Open movie page</a>
+        <a class="danger" href="{{ url_for('admin.catalog_delete', movie_id=movie_id) }}">Delete this movie</a>
+      {% endif %}
+    </div>
+  </form>
+{% endblock %}

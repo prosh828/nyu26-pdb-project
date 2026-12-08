@@ -38,6 +38,7 @@
 <body class="{% block body_class %}{% endblock %}">
   <nav>
     <a href="{{ url_for('index') }}"><strong>Recco</strong></a>
+    <a href="{{ url_for('top_rated') }}">Top Rated</a>
     {% if current_user %}
       {% if current_user.role == 'admin' %}
         <a href="{{ url_for('pages.admin_home') }}">Admin</a>
