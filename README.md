@@ -149,6 +149,9 @@ docker compose -f env/docker-compose.yml exec -T db mysql -urecco -preccopass --
 │   └── 04_test_queries.sql# The same queries with concrete values (for testing)
 ├── db/import/
 │   └── movielens.sql      # MovieLens CSV → tables (run by the loader container)
+├── db/migrations/         # ALTERs for an existing DB volume (alternative to down -v)
+├── docs/
+│   └── item-to-item.md    # co-like / co-watch recommendations, cosine similarity (for the report)
 ├── data/                  # Where to put a MovieLens CSV you downloaded yourself (optional, git-ignored)
 └── part2/                 # Part 2 relational design materials (diagrams, report, submission)
 ```
@@ -310,6 +313,9 @@ docker compose -f env/docker-compose.yml exec -T db mysql -urecco -preccopass --
 │   └── 04_test_queries.sql# 같은 쿼리를 실제 값으로 (테스트용)
 ├── db/import/
 │   └── movielens.sql      # MovieLens CSV → 테이블 (loader 컨테이너가 실행)
+├── db/migrations/         # 기존 DB 볼륨에 적용하는 ALTER (down -v 대신)
+├── docs/
+│   └── item-to-item.md    # co-like / co-watch 추천, 코사인 유사도 설명 (보고서용, 영어)
 ├── data/                  # 직접 받은 MovieLens CSV 를 둘 곳 (선택, git 제외)
 └── part2/                 # Part 2 관계형 DB 설계 참고 자료 (다이어그램, 보고서, 제출본)
 ```

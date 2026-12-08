@@ -4,7 +4,7 @@
 -- value, so no user input is ever pasted into SQL text.
 -- 04_test_queries.sql runs the same queries with concrete values.
 --
--- 24-hour rule: a movie shown in a PERSONAL list (genre, item_cf) is not
+-- 24-hour rule: a movie shown in a PERSONAL list (genre, item_cf, co_watch) is not
 -- put in or shown from another personal list for 24 hours. Refreshing the
 -- same list shows the same list. Popular charts are exempt both ways.
 -- =====================================================================
@@ -122,20 +122,41 @@ ORDER BY s.avg_score DESC, s.n_ratings DESC, m.title
 LIMIT 10;
 
 -- ---------------------------------------------------------------------
--- (7) "Because you liked X" — item-to-item (use case 8)
+-- (7) "Because you liked X" — item-to-item, co-like (use case 8)
 -- ---------------------------------------------------------------------
-SELECT m.movie_id, m.title,
-       COUNT(*)             AS co_raters,
-       ROUND(AVG(r.score), 2) AS avg_co_score
-FROM   ratings r
-JOIN   movies  m ON m.movie_id = r.movie_id
-WHERE  r.user_id IN (SELECT x.user_id FROM ratings x            -- people who liked X
-                     WHERE x.movie_id = %(seed_movie_id)s
-                       AND x.score   >= 4.0
-                       AND x.user_id <> %(user_id)s)
-  AND  r.score    >= 4.0                                        -- ... and also liked this
-  AND  r.movie_id <> %(seed_movie_id)s
-  AND  NOT EXISTS (SELECT 1 FROM ratings r2
+-- Cosine similarity of the two movies' "liked" sets (score >= 4.0):
+--   co / SQRT(liked X * liked Y)
+-- where co = people who liked both. A raw co count would rank the most
+-- popular movies first for every X; the cosine divides that out.
+-- At least %(min_co)s people (5 in the app) must have liked both.
+WITH fans AS (             -- people other than the user who liked X
+    SELECT x.user_id
+    FROM   ratings x
+    WHERE  x.movie_id = %(seed_movie_id)s
+      AND  x.score   >= 4.0
+      AND  x.user_id <> %(user_id)s
+), co AS (                 -- how many of them also liked each other movie
+    SELECT r.movie_id, COUNT(*) AS co_users
+    FROM   ratings r
+    JOIN   fans f ON f.user_id = r.user_id
+    WHERE  r.score    >= 4.0
+      AND  r.movie_id <> %(seed_movie_id)s
+    GROUP BY r.movie_id
+    HAVING COUNT(*) >= %(min_co)s
+), likers AS (             -- how many people liked each of those movies at all
+    SELECT r.movie_id, COUNT(*) AS n_users
+    FROM   ratings r
+    JOIN   co ON co.movie_id = r.movie_id
+    WHERE  r.score   >= 4.0
+      AND  r.user_id <> %(user_id)s
+    GROUP BY r.movie_id
+)
+SELECT m.movie_id, m.title, co.co_users,
+       ROUND(co.co_users / SQRT(l.n_users * (SELECT COUNT(*) FROM fans)), 3) AS cosine
+FROM   co
+JOIN   likers l ON l.movie_id = co.movie_id
+JOIN   movies m ON m.movie_id = co.movie_id
+WHERE  NOT EXISTS (SELECT 1 FROM ratings r2
                    WHERE r2.user_id = %(user_id)s AND r2.movie_id = m.movie_id)
   AND  NOT EXISTS (SELECT 1 FROM view_events ve
                    WHERE ve.user_id = %(user_id)s AND ve.movie_id = m.movie_id
@@ -146,12 +167,11 @@ WHERE  r.user_id IN (SELECT x.user_id FROM ratings x            -- people who li
                    WHERE rc.user_id = %(user_id)s AND rc.movie_id = m.movie_id
                      AND rc.strategy <> 'popular'       -- chart displays do not count
                      AND rc.shown_at >= NOW() - INTERVAL 1 DAY)
-GROUP BY m.movie_id, m.title
-ORDER BY co_raters DESC, avg_co_score DESC, m.title
+ORDER BY cosine DESC, co.co_users DESC, m.title
 LIMIT 10;
 
 -- ---------------------------------------------------------------------
--- (8) Regenerate a user's three ranked lists (use case 12)
+-- (8) Regenerate a user's ranked lists: genre, popular, co-like, co-watch (use case 12)
 -- ---------------------------------------------------------------------
 -- gen_at: one timestamp for the whole run, e.g. datetime.now(timezone.utc)
 
@@ -225,23 +245,34 @@ SELECT %(user_id)s, c.movie_id, 'popular', NULL,
        c.viewers, %(gen_at)s
 FROM   candidates c;
 
--- 8c: "Because you liked X" list, one per seed movie X
+-- 8c: co-like, "Because you liked X" (strategy 'item_cf'), one list per
+--     seed X = one of the user's most recent movies rated 4.0+.
+--     Q7 stored; score = cosine similarity.
 INSERT INTO recommendations
        (user_id, movie_id, strategy, seed_movie_id, rec_rank, score, generated_at)
-WITH candidates AS (       -- Q7 for the seed movie
-    SELECT m.movie_id, m.title,
-           COUNT(*)     AS co_raters,
-           AVG(r.score) AS avg_co_score
-    FROM   ratings r
-    JOIN   movies  m ON m.movie_id = r.movie_id
-    WHERE  r.user_id IN (SELECT x.user_id FROM ratings x
-                         WHERE x.movie_id = %(seed_movie_id)s
-                           AND x.score   >= 4.0
-                           AND x.user_id <> %(user_id)s)
-      AND  r.score    >= 4.0
-      AND  r.movie_id <> %(seed_movie_id)s
-      AND  NOT EXISTS (SELECT 1 FROM ratings r
-                       WHERE r.user_id = %(user_id)s AND r.movie_id = m.movie_id)
+WITH fans AS (
+    SELECT x.user_id FROM ratings x
+    WHERE  x.movie_id = %(seed_movie_id)s AND x.score >= 4.0 AND x.user_id <> %(user_id)s
+), co AS (
+    SELECT r.movie_id, COUNT(*) AS co_users
+    FROM   ratings r JOIN fans f ON f.user_id = r.user_id
+    WHERE  r.score >= 4.0 AND r.movie_id <> %(seed_movie_id)s
+    GROUP BY r.movie_id
+    HAVING COUNT(*) >= %(min_co)s
+), likers AS (
+    SELECT r.movie_id, COUNT(*) AS n_users
+    FROM   ratings r JOIN co ON co.movie_id = r.movie_id
+    WHERE  r.score >= 4.0 AND r.user_id <> %(user_id)s
+    GROUP BY r.movie_id
+), candidates AS (
+    SELECT m.movie_id, m.title, co.co_users,
+           co.co_users / SQRT(l.n_users * (SELECT COUNT(*) FROM fans)) AS cosine
+    FROM   co
+    JOIN   likers l ON l.movie_id = co.movie_id
+    JOIN   movies m ON m.movie_id = co.movie_id
+    WHERE  TRUE
+      AND  NOT EXISTS (SELECT 1 FROM ratings r2
+                       WHERE r2.user_id = %(user_id)s AND r2.movie_id = m.movie_id)
       AND  NOT EXISTS (SELECT 1 FROM view_events ve
                        WHERE ve.user_id = %(user_id)s AND ve.movie_id = m.movie_id
                          AND ve.progress >= 90)
@@ -251,19 +282,70 @@ WITH candidates AS (       -- Q7 for the seed movie
                        WHERE rc.user_id = %(user_id)s AND rc.movie_id = m.movie_id
                          AND rc.strategy <> 'popular'       -- chart displays do not count
                          AND rc.shown_at >= NOW() - INTERVAL 1 DAY)
-    GROUP BY m.movie_id, m.title
-    ORDER BY co_raters DESC, avg_co_score DESC, m.title
+    ORDER BY cosine DESC, co.co_users DESC, m.title
     LIMIT 10
 )
 SELECT %(user_id)s, c.movie_id, 'item_cf', %(seed_movie_id)s,
-       ROW_NUMBER() OVER (ORDER BY c.co_raters DESC, c.avg_co_score DESC, c.title),
-       c.co_raters, %(gen_at)s
+       ROW_NUMBER() OVER (ORDER BY c.cosine DESC, c.co_users DESC, c.title),
+       ROUND(c.cosine, 3), %(gen_at)s
+FROM   candidates c;
+
+-- 8d: co-watch, "Because you watched X" (strategy 'co_watch'), one list per
+--     seed X = one of the user's most recently watched movies.
+--     "Watched" = rated at any score, or played to at least
+--     %(watched_progress)s percent (50 in the app). MovieLens has ratings
+--     but no viewing log, so a rating counts as having watched the movie.
+--     Same cosine as 8c over the "watched" sets; score = cosine.
+INSERT INTO recommendations
+       (user_id, movie_id, strategy, seed_movie_id, rec_rank, score, generated_at)
+WITH watched AS (
+    SELECT user_id, movie_id FROM ratings
+    UNION
+    SELECT user_id, movie_id FROM view_events WHERE progress >= %(watched_progress)s
+), fans AS (               -- people other than the user who watched X
+    SELECT w.user_id FROM watched w
+    WHERE  w.movie_id = %(seed_movie_id)s AND w.user_id <> %(user_id)s
+), co AS (                 -- how many of them also watched each other movie
+    SELECT w.movie_id, COUNT(*) AS co_users
+    FROM   watched w JOIN fans f ON f.user_id = w.user_id
+    WHERE  w.movie_id <> %(seed_movie_id)s
+    GROUP BY w.movie_id
+    HAVING COUNT(*) >= %(min_co)s
+), watchers AS (           -- how many people watched each of those movies at all
+    SELECT w.movie_id, COUNT(*) AS n_users
+    FROM   watched w JOIN co ON co.movie_id = w.movie_id
+    WHERE  w.user_id <> %(user_id)s
+    GROUP BY w.movie_id
+), candidates AS (
+    SELECT m.movie_id, m.title, co.co_users,
+           co.co_users / SQRT(wt.n_users * (SELECT COUNT(*) FROM fans)) AS cosine
+    FROM   co
+    JOIN   watchers wt ON wt.movie_id = co.movie_id
+    JOIN   movies m    ON m.movie_id  = co.movie_id
+    WHERE  TRUE
+      AND  NOT EXISTS (SELECT 1 FROM ratings r2
+                       WHERE r2.user_id = %(user_id)s AND r2.movie_id = m.movie_id)
+      AND  NOT EXISTS (SELECT 1 FROM view_events ve
+                       WHERE ve.user_id = %(user_id)s AND ve.movie_id = m.movie_id
+                         AND ve.progress >= 90)
+      AND  NOT EXISTS (SELECT 1 FROM hidden_movies h
+                       WHERE h.user_id = %(user_id)s AND h.movie_id = m.movie_id)
+      AND  NOT EXISTS (SELECT 1 FROM recommendations rc
+                       WHERE rc.user_id = %(user_id)s AND rc.movie_id = m.movie_id
+                         AND rc.strategy <> 'popular'       -- chart displays do not count
+                         AND rc.shown_at >= NOW() - INTERVAL 1 DAY)
+    ORDER BY cosine DESC, co.co_users DESC, m.title
+    LIMIT 10
+)
+SELECT %(user_id)s, c.movie_id, 'co_watch', %(seed_movie_id)s,
+       ROW_NUMBER() OVER (ORDER BY c.cosine DESC, c.co_users DESC, c.title),
+       ROUND(c.cosine, 3), %(gen_at)s
 FROM   candidates c;
 
 -- ---------------------------------------------------------------------
 -- (9) Serve the latest list and mark it as shown (use case 8)
 -- ---------------------------------------------------------------------
--- 9a: rows to display (seed_movie_id is NULL except for item_cf lists)
+-- 9a: rows to display (seed_movie_id is NULL except for item_cf / co_watch lists)
 SELECT r.rec_id, r.rec_rank, m.movie_id, m.title, r.score
 FROM   recommendations r
 JOIN   movies m ON m.movie_id = r.movie_id

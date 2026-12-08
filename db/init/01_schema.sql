@@ -170,7 +170,11 @@ CREATE TABLE hidden_movies (
 -- 10. recommendations — one row per movie in a stored, ranked list
 --     (rec_for, rec_movie, based_on).
 --     A list = (user_id, strategy, seed_movie_id, generated_at).
---     seed_movie_id is set only for 'item_cf' ("Because you liked X").
+--     strategy: 'genre', 'popular' (no seed) or one of the two
+--     item-to-item flavours, which have a seed movie X:
+--       'item_cf'  co-like:  "Because you liked X"   (both rated 4.0+)
+--       'co_watch' co-watch: "Because you watched X" (both rated or watched)
+--     seed_movie_id is set only for those two.
 --     seed_key turns NULL into 0, because MySQL treats NULLs as
 --     distinct in UNIQUE indexes; without it, lists that have no
 --     seed movie could hold two rows with the same rank.
@@ -194,12 +198,13 @@ CREATE TABLE recommendations (
     INDEX rec_user_shown_idx (user_id, shown_at),
     INDEX rec_movie_idx (movie_id),
     INDEX rec_seed_idx (seed_movie_id),
-    CONSTRAINT rec_strategy_chk CHECK (strategy IN ('popular', 'genre', 'item_cf')),
+    CONSTRAINT rec_strategy_chk CHECK (strategy IN ('popular', 'genre', 'item_cf', 'co_watch')),
     CONSTRAINT rec_rank_chk     CHECK (rec_rank >= 1),
-    -- A seed movie exists exactly when the list is "Because you liked X".
+    -- A seed movie exists exactly when the list is item-to-item
+    -- ("Because you liked X" or "Because you watched X").
     CONSTRAINT rec_seed_strategy_chk
-        CHECK ((strategy = 'item_cf') = (seed_movie_id IS NOT NULL)),
-    -- "Because you liked X" never recommends X itself.
+        CHECK ((strategy IN ('item_cf', 'co_watch')) = (seed_movie_id IS NOT NULL)),
+    -- An item-to-item list never recommends X itself.
     CONSTRAINT rec_seed_self_chk
         CHECK (seed_movie_id IS NULL OR seed_movie_id <> movie_id),
     -- A row cannot be shown before its list was generated.
@@ -209,7 +214,7 @@ CREATE TABLE recommendations (
         ON DELETE CASCADE,
     CONSTRAINT rec_movie_fk FOREIGN KEY (movie_id) REFERENCES movies (movie_id)
         ON DELETE CASCADE,
-    -- A "Because you liked X" list is meaningless without X.
+    -- An item-to-item list is meaningless without X.
     CONSTRAINT rec_seed_fk  FOREIGN KEY (seed_movie_id) REFERENCES movies (movie_id)
         ON DELETE CASCADE
 );

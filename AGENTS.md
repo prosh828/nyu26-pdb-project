@@ -33,10 +33,11 @@ app/                     Flask app (Dockerfile, requirements.txt, recco/ package
   recco/admin.py         admin sub-menu (`SECTIONS`) and /admin/stats (+ `GET /api/admin/stats`), incl. most-rated movies
   recco/catalog.py       use case 10: /admin/catalog movies + genre tags (add/edit/delete; role check inside the SQL)
   recco/data.py          use case 11: /admin/data MovieLens CSV upload/import (same script as the loader) + TMDB posters
-  recco/recommend.py     use cases 8 + 12: generate (Part 2 query 8) and serve (query 9) the stored genre / item_cf /
-                         popular lists; rows on `/` and `/home`, POST /recommendations/refresh, GET /api/recommendations,
-                         /admin/recommendations (regenerate everyone or one user, preview without stamping);
-                         lists older than 24 h regenerate on the next visit. Rules: docs/recommendations.md
+  recco/recommend.py     use cases 8 + 12: generate (Part 2 query 8) and serve (query 9) the stored genre / item_cf
+                         (co-like) / co_watch / popular lists; rows on `/` and `/home`, POST /recommendations/refresh,
+                         GET /api/recommendations, /admin/recommendations (regenerate everyone or one user, preview
+                         without stamping); lists older than 24 h regenerate on the next visit.
+                         Rules: docs/recommendations.md; item-to-item: docs/item-to-item.md
   recco/templates/admin/ admin pages; `_layout.html` draws the sub-menu (+ static/admin.css, static/admin-charts.js)
   recco/templates/       Jinja pages; `base.html` holds the role-aware navigation
   recco/movies.py        `GET /api/movies` JSON API (title search + pagination, incl. poster_url); its SQL lives here
@@ -50,6 +51,7 @@ app/                     Flask app (Dockerfile, requirements.txt, recco/ package
   recco/lists.py         watchlist + hidden movies JSON API (`/api/watchlist`, `/api/hidden`); `my_list_ids()` Jinja global
   recco/templates/_movies.html  shared `movie_row` carousel macro (+ static/carousel.css, static/carousel.js)
   tests/                 unittest tests (read-only against the running DB), see "Running and verifying"
+db/migrations/           ALTERs that bring an EXISTING volume up to db/init (instead of down -v); see below
 db/init/                 SQL run automatically ONLY when the DB volume is empty
   01_schema.sql          10 tables (source of truth for the schema)
   02_sample_data.sql     hand-crafted sample data incl. demo accounts
@@ -90,6 +92,9 @@ docker compose -f env/docker-compose.yml down -v && docker compose -f env/docker
   Only `requirements.txt` or `Dockerfile` changes need `--build`.
 - **After any change in `db/init/` or `db/import/`, reset the volume (`down -v`, then `up -d`).** Init scripts
   never re-run on an existing volume. Tell the user that their local data will be wiped.
+  When a schema change has a file in `db/migrations/`, running it on the existing DB is the alternative
+  that keeps the data (`... exec -T db mysql -urecco -preccopass recco < db/migrations/<file>.sql`);
+  `001_co_watch_strategy.sql` adds the `co_watch` strategy.
 - Regression test for the schema and queries, on a **fresh, sample-only** DB (it inserts rows,
   so a second run fails on purpose):
   ```bash
@@ -153,8 +158,10 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
 `time_zone = '+00:00'` on every connection. In Python use `datetime.now(timezone.utc)`.
 
 **recommendations**
-- A *list* = (user_id, strategy, seed_movie_id, generated_at). strategy ∈ `popular`, `genre`, `item_cf`.
-- `seed_movie_id` is set **only** for `item_cf` ("Because you liked X"), and never equals `movie_id`.
+- A *list* = (user_id, strategy, seed_movie_id, generated_at). strategy ∈ `popular`, `genre`, `item_cf`,
+  `co_watch`. The strategy is the flag between the two item-to-item kinds: `item_cf` = co-like
+  ("Because you liked X"), `co_watch` = co-watch ("Because you watched X").
+- `seed_movie_id` is set **only** for `item_cf` and `co_watch`, and never equals `movie_id`.
 - Column is `rec_rank`, not `rank`, because `RANK` is a reserved word in MySQL 8.
 - `seed_key = COALESCE(seed_movie_id, 0)` is a **VIRTUAL** generated column. It exists because
   UNIQUE treats NULLs as distinct. It cannot be STORED because `seed_movie_id`'s FK is CASCADE.
@@ -167,7 +174,10 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
 - **Liked** = score >= 4.0. **Top-rated / genre picks** need at least 3 ratings per movie.
 - **Trending** = views in the last 7 days, ranked by distinct viewers, then total views.
 - **Continue watching** = the latest view event per movie has progress < 90.
-- Personal recommendations (`genre`, `item_cf`) exclude movies the user rated, finished (>= 90),
+- **Item-to-item** = cosine similarity of two movies' user sets, `co / SQRT(|X| * |Y|)`, with at least
+  `MIN_CO_USERS` (5) users in common. co-like sets = users who rated the movie 4.0+; co-watch sets =
+  users who rated it at any score or played it to `WATCHED_PROGRESS` (50) percent.
+- Personal recommendations (`genre`, `item_cf`, `co_watch`) exclude movies the user rated, finished (>= 90),
   hid, or saw in another personal list in the last 24 hours.
 - **24-hour rule**: counted from the first `shown_at`. Refreshing a page shows the same list.
   `popular` charts are exempt in both directions.
