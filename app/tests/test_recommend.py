@@ -9,6 +9,7 @@ Fixture (on top of WatchTestCase's users admin, alice, legacy, ml_user_1):
   alice: favourite genre Sci-Fi; liked 10 (Sci-Fi, 5.0); rated 11 (3.0).
   Other users rate so that 12, 13, 14 have 3+ ratings and are liked by fans of 10.
 """
+import threading
 from datetime import datetime, timedelta
 
 from recco import db, recommend
@@ -160,6 +161,15 @@ class ServeTest(RecommendTestCase):
         self.client.put("/api/hidden/12")
         self.assertEqual(self.rows_api()["for-you"], [16])
 
+    def test_empty_new_run_keeps_serving_the_previous_list(self):
+        """A run with no candidates stores nothing; the earlier list is still served,
+        minus anything rated, finished or hidden since."""
+        self.login()
+        self.rows_api()                                             # 13, 12, 16 shown now
+        self.client.post("/recommendations/refresh")                # all shown < 24 h ago: no new genre rows
+        self.client.put("/api/hidden/16")
+        self.assertEqual(self.rows_api()["for-you"], [13, 12])
+
     def test_new_list_skips_movies_shown_in_last_24_hours(self):
         self.login()
         self.rows_api()                                             # 13, 12, 16 shown now
@@ -185,6 +195,52 @@ class ServeTest(RecommendTestCase):
                        "Refresh my recommendations"):
             self.assertIn(needle, home)
         self.assertIn("Recommended for You", self.client.get("/").get_data(as_text=True))
+
+
+class ConcurrencyTest(RecommendTestCase):
+    """Two requests for the same user at the same moment (double click, two tabs)."""
+
+    def run_parallel(self, *jobs):
+        errors, barrier = [], threading.Barrier(len(jobs))
+
+        def worker(job):
+            conn = support.connect_test_db()
+            try:
+                barrier.wait()
+                job(conn)
+            except Exception as exc:          # collected and reported by the test
+                errors.append(exc)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=worker, args=(job,)) for job in jobs]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+
+    def test_parallel_generation_gets_distinct_run_times(self):
+        uid = self.ids["alice"]
+        self.run_parallel(*(lambda conn: recommend.generate_for_user(conn, uid, GEN) for _ in range(4)))
+        runs = self.rows("""SELECT COUNT(DISTINCT generated_at) AS runs, COUNT(*) AS n FROM recommendations
+                            WHERE user_id = %(u)s AND strategy = 'item_cf'""", {"u": uid})[0]
+        self.assertEqual(runs["runs"], 4)                       # no UNIQUE error, four separate runs
+
+    def test_parallel_serving_keeps_the_24_hour_rule(self):
+        uid = self.ids["alice"]
+        with self.app.app_context():
+            recommend.generate_for_user(db.get_db(), uid)
+        # genre list: 13, 12, 16; "Because you liked 10": 13, 12, 14. Serve both at once.
+        for _ in range(3):
+            support.execute_checked(self.conn, "UPDATE recommendations SET shown_at = NULL")
+            self.conn.commit()
+            self.run_parallel(lambda conn: recommend.serve(conn, uid, "genre"),
+                              lambda conn: recommend.serve(conn, uid, "item_cf", 10))
+            both = self.rows("""SELECT movie_id FROM recommendations
+                                WHERE user_id = %(u)s AND shown_at IS NOT NULL AND strategy <> 'popular'
+                                GROUP BY movie_id HAVING COUNT(DISTINCT strategy) > 1""", {"u": uid})
+            self.assertEqual(list(both), [])                    # no movie shown in both lists
 
 
 class AdminRegenerateTest(RecommendTestCase):
