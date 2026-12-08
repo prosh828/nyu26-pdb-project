@@ -3,7 +3,7 @@ import os
 import click
 from flask import Flask, render_template
 from werkzeug.security import generate_password_hash
-from . import admin, auth, browse, db, lists, movielens, movies, pages, search, tmdb, watch
+from . import admin, auth, browse, db, lists, movielens, movies, pages, recommend, search, tmdb, watch
 
 
 def create_app():
@@ -37,7 +37,8 @@ def create_app():
         """Public landing page: Netflix-style movie rows (see recco/browse.py)."""
         user = auth.load_current_user()
         return render_template("index.html", collections=browse.load_collections(user),
-                               continue_row=browse.load_continue_watching(user))
+                               continue_row=browse.load_continue_watching(user),
+                               recommendation_rows=recommend.load_rows(user))
 
     @app.route("/health")
     def health():

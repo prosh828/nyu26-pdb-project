@@ -30,8 +30,10 @@ app/                     Flask app (Dockerfile, requirements.txt, recco/ package
   recco/tmdb.py          `flask fetch-posters`: fill movies.poster_url / runtime from TMDB
   recco/auth.py          /register, /login, /logout + `login_required` / `admin_required` / `load_current_user`
   recco/pages.py         /home (any signed-in user) and /admin (admin only) overview
-  recco/admin.py         admin sub-menu pages (`SECTIONS`): /admin/stats (+ `GET /api/admin/stats`) and the
-                         placeholder pages /admin/catalog, /admin/data, /admin/recommendations
+  recco/admin.py         admin sub-menu pages (`SECTIONS`): /admin/stats (+ `GET /api/admin/stats`),
+                         /admin/recommendations (+ `POST /api/admin/recommendations/regenerate`) and the
+                         placeholder pages /admin/catalog, /admin/data
+  recco/recommend.py     stored personal lists: generate (query (8a) genre, (8b) popular) and serve (query (9))
   recco/templates/admin/ admin pages; `_layout.html` draws the sub-menu (+ static/admin.css, static/admin-charts.js)
   recco/templates/       Jinja pages; `base.html` holds the role-aware navigation
   recco/movies.py        `GET /api/movies` JSON API (title search + pagination, incl. poster_url); its SQL lives here
@@ -48,6 +50,7 @@ db/init/                 SQL run automatically ONLY when the DB volume is empty
 db/import/movielens.sql  MovieLens CSV -> tables (run by the loader service, not by MySQL init)
 sql/03_queries.sql       the 11 app queries with %(name)s placeholders (reference, not runnable)
 sql/04_test_queries.sql  the same queries with concrete values + EXPECTED ERROR checks
+docs/recommendations.md  how recommendations are generated, ranked and shown (report material)
 data/                    optional local MovieLens CSVs in data/ml-latest-small/ (git-ignored)
 part2/                   Part 2 deliverables: report, diagrams, submitted SQL — READ-ONLY
 ```
@@ -156,7 +159,9 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
 
 ## Business rules the queries implement (see `sql/03_queries.sql`)
 
-- **Liked** = score >= 4.0. **Top-rated / genre picks** need at least 3 ratings per movie.
+- **Liked** = score >= 4.0. **Top-rated** (Q5) needs at least 3 ratings per movie; **genre picks**
+  (Q6/Q8a, `%(min_ratings)s`) need `recommend.GENRE_MIN_RATINGS` = 30 in the app (3 in `sql/04`).
+  Why, and how ranks work: `docs/recommendations.md`.
 - **Trending** = views in the last 7 days, ranked by distinct viewers, then total views.
 - **Continue watching** = the latest view event per movie has progress < 90.
 - Personal recommendations (`genre`, `item_cf`) exclude movies the user rated, finished (>= 90),
@@ -209,6 +214,17 @@ All other FKs are `ON DELETE CASCADE`. Every timestamp is `TIMESTAMP` stored and
   completion = share of (user, movie) pairs whose furthest progress is >= 90. Charts are drawn by
   `static/admin-charts.js` from `data-points` JSON, each with a table view; colors are categorical
   slots 1-2 of the data-viz default palette (blue, orange = finished).
+- Recommendations (`recco/recommend.py`, explained in `docs/recommendations.md`; keep that file in step):
+  the `genre` and `popular` lists (`item_cf` not built yet). The
+  SQL is queries (8a), (8b) and (9) of `sql/03_queries.sql`, copied unchanged (Q9a adds only card columns);
+  change both places together. `regenerate()` = one transaction per user: lock the user row
+  (`SELECT ... FOR UPDATE`), take `generated_at` from the DB's `NOW()` and never reuse a second already
+  used by that user (the list key is `generated_at`). `load_rows()` runs on `/` for a signed-in user:
+  a strategy whose newest list is missing or older than `STALE_AFTER_HOURS` (24) is regenerated; if the
+  new list is empty the row is hidden (an old chart is never shown as "this week"); otherwise Q9a serves
+  the newest list and Q9b stamps exactly the displayed rows. Rows "Top Picks for You" (genre) and
+  "Trending This Week" (popular) come right after Continue Watching. Admins regenerate for all app
+  users (password hash not `!`) or one user, and preview a user's lists without stamping `shown_at`.
 - Movie lists on public pages use the `movie_row` macro from `templates/_movies.html`; do not copy
   the card markup. After inserting rows with JS, call `window.initCarousels(element)`.
 - Search (`recco/search.py`): a title matches when it shares a run of at least

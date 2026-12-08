@@ -94,11 +94,12 @@ WITH taste AS (            -- favourite genres + genres of movies rated 4.0 or h
     FROM   ratings r
     JOIN   movie_genres mg ON mg.movie_id = r.movie_id
     WHERE  r.user_id = %(user_id)s AND r.score >= 4.0
-), movie_stats AS (        -- same minimum of 3 ratings as Q5
+), movie_stats AS (        -- trust an average only with enough ratings: the app passes
+                           -- 30 (recco/recommend.py GENRE_MIN_RATINGS); sql/04 uses 3 like Q5
     SELECT movie_id, AVG(score) AS avg_score, COUNT(*) AS n_ratings
     FROM   ratings
     GROUP BY movie_id
-    HAVING COUNT(*) >= 3
+    HAVING COUNT(*) >= %(min_ratings)s
 )
 SELECT m.movie_id, m.title, ROUND(s.avg_score, 2) AS avg_score, s.n_ratings
 FROM   movies m
@@ -164,11 +165,12 @@ WITH taste AS (            -- favourite genres + genres of movies rated 4.0 or h
     FROM   ratings r
     JOIN   movie_genres mg ON mg.movie_id = r.movie_id
     WHERE  r.user_id = %(user_id)s AND r.score >= 4.0
-), movie_stats AS (        -- same minimum of 3 ratings as Q5
+), movie_stats AS (        -- trust an average only with enough ratings: the app passes
+                           -- 30 (recco/recommend.py GENRE_MIN_RATINGS); sql/04 uses 3 like Q5
     SELECT movie_id, AVG(score) AS avg_score, COUNT(*) AS n_ratings
     FROM   ratings
     GROUP BY movie_id
-    HAVING COUNT(*) >= 3
+    HAVING COUNT(*) >= %(min_ratings)s
 ), candidates AS (
     SELECT m.movie_id, m.title, s.avg_score, s.n_ratings
     FROM   movies m

@@ -119,3 +119,28 @@ main.admin-main { max-width: 76rem; margin: 0 auto; padding: 1.25rem 1.5rem 3rem
   main.admin-main { padding-left: 1rem; padding-right: 1rem; }
   .admin-nav { padding: 0 .5rem; }
 }
+
+/* --- recommendations ------------------------------------------------------- */
+.page-head code, .tile code, .regen code { font-size: .8em; color: var(--ink-2); }
+.badge.ok { background: #dcfce7; color: #006300; }
+.strategy-tiles { grid-template-columns: repeat(auto-fill, minmax(16rem, 1fr)); }
+.strategy-tiles .tile-label { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.strategy-tiles .tile-note { margin-top: .35rem; }
+dl.mini { display: grid; grid-template-columns: auto 1fr; gap: .2rem .75rem; margin: .7rem 0 0; font-size: .82rem; }
+dl.mini dt { color: var(--ink-2); font-weight: 400; }
+dl.mini dd { margin: 0; }
+.regen { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 1rem 1.5rem; }
+.regen label { margin: 0; font-weight: 600; font-size: .85rem; }
+.regen select { display: block; margin-top: .3rem; padding: .35rem .5rem; font: inherit; }
+.regen fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem 1rem; }
+.regen legend { font-weight: 600; font-size: .85rem; padding: 0; margin-bottom: .3rem; }
+.regen label.check { font-weight: 400; display: flex; align-items: center; gap: .35rem; }
+.regen .run { padding: .5rem 1.1rem; border: 0; border-radius: 6px; background: var(--ink-1); color: #fff;
+  font: inherit; font-weight: 600; cursor: pointer; }
+.regen .run[disabled] { opacity: .5; cursor: wait; }
+.regen-status { flex-basis: 100%; margin: 0; color: var(--ink-2); font-size: .85rem; min-height: 1.2em; }
+.table-wrap.tall { max-height: 28rem; }
+.panel.table-view { margin-top: 0; }
+.panel.table-view h3 { margin: 0 0 .5rem; font-size: .98rem; }
+.muted { color: var(--ink-muted); font-size: .9em; }
+.table-view th { white-space: nowrap; }

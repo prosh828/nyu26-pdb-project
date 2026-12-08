@@ -3,7 +3,8 @@
   /admin                    overview with links to every section (route in pages.py)
   /admin/catalog            catalogue management: movies and genre tags    (placeholder)
   /admin/data               MovieLens CSV upload into movies/genres/ratings (placeholder)
-  /admin/recommendations    popular / genre / item-to-item algorithms       (placeholder)
+  /admin/recommendations    stored genre / popular lists: summary, per-user preview, regenerate
+  POST /api/admin/recommendations/regenerate
   /admin/stats              statistics with charts, ?days=7|30|90|365|all
   GET /api/admin/stats      the same numbers as JSON
 
@@ -14,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, jsonify, render_template, request
 
-from . import db
+from . import db, recommend
 from .auth import admin_required
 
 bp = Blueprint("admin", __name__)
@@ -268,13 +269,110 @@ def data():
     ])
 
 
+# --- recommendations ------------------------------------------------------------
+# App accounts only: imported MovieLens users (password hash '!') can never log in,
+# so lists for them would never be shown.
+APP_USERS_SQL = """
+SELECT user_id, username FROM users WHERE password_hash <> '!' ORDER BY username
+"""
+APP_USER_SQL = """
+SELECT user_id, username FROM users WHERE password_hash <> '!' AND username = %(username)s
+"""
+REC_SUMMARY_SQL = """
+SELECT strategy, COUNT(DISTINCT user_id) AS users, COUNT(*) AS row_count,
+       SUM(shown_at IS NOT NULL) AS shown, MAX(generated_at) AS last_generated
+FROM recommendations GROUP BY strategy
+"""
+# Each app user's newest list per strategy: when, how many rows, how many shown.
+LATEST_LISTS_SQL = """
+SELECT u.username, r.strategy, r.generated_at, COUNT(*) AS row_count,
+       SUM(r.shown_at IS NOT NULL) AS shown
+FROM   recommendations r
+JOIN   users u ON u.user_id = r.user_id
+JOIN  (SELECT user_id, strategy, seed_key, MAX(generated_at) AS generated_at
+       FROM recommendations GROUP BY user_id, strategy, seed_key) AS l
+       ON l.user_id = r.user_id AND l.strategy = r.strategy AND l.seed_key = r.seed_key
+      AND l.generated_at = r.generated_at
+WHERE  u.password_hash <> '!'
+GROUP BY u.username, r.strategy, r.generated_at
+ORDER BY u.username, r.strategy
+"""
+STRATEGY_INFO = [
+    ("genre", "Genre", f"Highly rated movies ({recommend.GENRE_MIN_RATINGS}+ ratings) in the user's favourite genres and the genres "
+                       "of movies they rated 4.0+. Score = average rating. 24-hour rule applies."),
+    ("popular", "Popular", "Trending: most distinct viewers in the last 7 days, minus what the user rated, "
+                           "finished or hid. Score = viewers. A chart, so no 24-hour rule."),
+    ("item_cf", "Item-to-item", "\"Because you liked X\": movies that people who liked X also liked. Not built yet."),
+]
+
+
+def _ts(value):
+    return value.strftime("%Y-%m-%d %H:%M:%S UTC") if value else None
+
+
+def _json_body():
+    body = request.get_json(silent=True) if request.is_json else None
+    if not isinstance(body, dict):
+        return None
+    return body
+
+
 @bp.route("/admin/recommendations")
 @admin_required
 def recommendations():
-    return _placeholder("admin.recommendations", [
-        "Popular: the most-rated movies chart, shared by everyone.",
-        "Genre: top-rated movies in each user's favourite genres.",
-        "Item-to-item: \"Because you liked X\" lists from co-rated movies.",
-        "Regenerate the stored lists and see when each was last refreshed.",
-    ])
+    conn = db.get_db()
+    with conn.cursor() as cur:
+        cur.execute(REC_SUMMARY_SQL)
+        summary = {r["strategy"]: r for r in cur.fetchall()}
+        cur.execute(LATEST_LISTS_SQL)
+        latest = {}
+        for r in cur.fetchall():
+            latest.setdefault(r["username"], {})[r["strategy"]] = r
+        cur.execute(APP_USERS_SQL)
+        users = cur.fetchall()
+    preview_name = request.args.get("user", "")
+    preview = None
+    match = next((u for u in users if u["username"] == preview_name), None)
+    if match:                      # what the user would see now; not stamped as shown
+        preview = {s: recommend.serve(conn, match["user_id"], s, stamp=False) for s in recommend.STRATEGIES}
+        preview_stale = recommend.stale_strategies(conn, match["user_id"])
+    else:
+        preview_stale = []
+    return render_template("admin/recommendations.html", strategies=STRATEGY_INFO, summary=summary,
+                           latest=latest, users=users, preview_name=preview_name, preview=preview,
+                           preview_stale=preview_stale,
+                           built=recommend.STRATEGIES, rows=recommend.ROWS, ts=_ts,
+                           stale_hours=recommend.STALE_AFTER_HOURS)
 
+
+@bp.route("/api/admin/recommendations/regenerate", methods=["POST"])
+@admin_required
+def regenerate_recommendations():
+    """{"username": "alice" | null (all app users), "strategies": ["genre", "popular"]}.
+
+    JSON only (415 otherwise), which keeps cross-site form posts out. One transaction per user."""
+    body = _json_body()
+    if body is None:
+        return jsonify({"error": {"code": "json_required", "message": "send a JSON object"}}), 415
+    strategies = body.get("strategies", list(recommend.STRATEGIES))
+    if not isinstance(strategies, list) or not strategies or \
+            any(s not in recommend.STRATEGIES for s in strategies):
+        return jsonify({"error": {"code": "invalid_parameter",
+                                  "message": f"strategies must be a non-empty list of {list(recommend.STRATEGIES)}"}}), 400
+    strategies = [s for s in recommend.STRATEGIES if s in strategies]
+    conn = db.get_db()
+    with conn.cursor() as cur:
+        username = body.get("username")
+        if username is None:
+            cur.execute(APP_USERS_SQL)
+        else:
+            cur.execute(APP_USER_SQL, {"username": str(username)})
+        users = cur.fetchall()
+    conn.rollback()                # end the read snapshot before the per-user transactions
+    if username is not None and not users:
+        return jsonify({"error": {"code": "not_found", "message": f"no app user {username!r}"}}), 404
+    results = []
+    for u in users:
+        counts = recommend.regenerate(conn, u["user_id"], strategies)
+        results.append({"username": u["username"], "generated_at": _ts(counts.pop("generated_at")), **counts})
+    return jsonify({"strategies": strategies, "users": results})

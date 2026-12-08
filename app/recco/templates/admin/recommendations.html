@@ -1,0 +1,133 @@
+{% extends "admin/_layout.html" %}
+{% block title %}Recommendations - Admin - Recco{% endblock %}
+{% block content %}
+  <header class="page-head">
+    <h1>Recommendations</h1>
+    <p>Personal lists stored in the <code>recommendations</code> table. A list also refreshes by itself when
+      a user opens the main page and their newest list is missing or older than {{ stale_hours }} hours.</p>
+  </header>
+
+  {# ------------------------------------------------------------ strategies #}
+  <h2 class="section-title">Algorithms</h2>
+  <div class="tiles strategy-tiles">
+    {% for key, label, about in strategies %}
+      {% set s = summary.get(key) %}
+      <div class="tile">
+        <p class="tile-label">{{ label }} <code>{{ key }}</code>
+          {% if key in built %}<span class="badge ok">Active</span>{% else %}<span class="badge">Coming soon</span>{% endif %}</p>
+        <p class="tile-note">{{ about }}</p>
+        {% if s %}
+          <dl class="mini">
+            <dt>Users with a list</dt><dd>{{ '{:,}'.format(s.users) }}</dd>
+            <dt>Rows stored</dt><dd>{{ '{:,}'.format(s.row_count) }} ({{ '{:,}'.format(s.shown | int) }} shown)</dd>
+            <dt>Last generated</dt><dd>{{ ts(s.last_generated) }}</dd>
+          </dl>
+        {% else %}
+          <p class="tile-note">No lists stored yet.</p>
+        {% endif %}
+      </div>
+    {% endfor %}
+  </div>
+
+  {# ------------------------------------------------------------ regenerate #}
+  <h2 class="section-title">Regenerate</h2>
+  <form class="panel regen" id="regen-form">
+    <label>User
+      <select name="username">
+        <option value="">All app users ({{ users | length }})</option>
+        {% for u in users %}<option value="{{ u.username }}">{{ u.username }}</option>{% endfor %}
+      </select>
+    </label>
+    <fieldset>
+      <legend>Lists</legend>
+      {% for key in built %}
+        <label class="check"><input type="checkbox" name="strategies" value="{{ key }}" checked> {{ rows[key].title }} <code>{{ key }}</code></label>
+      {% endfor %}
+    </fieldset>
+    <button type="submit" class="run">Regenerate now</button>
+    <p class="regen-status" id="regen-status" role="status"></p>
+  </form>
+
+  {# ------------------------------------------------------------ per user #}
+  <h2 class="section-title">Newest list per user</h2>
+  <div class="panel table-view">
+    <div class="table-wrap tall">
+      <table>
+        <thead><tr><th scope="col">User</th>
+          {% for key in built %}<th scope="col">{{ rows[key].title }}</th>{% endfor %}<th scope="col"></th></tr></thead>
+        <tbody>
+          {% for u in users %}
+            <tr><td>{{ u.username }}</td>
+              {% for key in built %}
+                {% set l = latest.get(u.username, {}).get(key) %}
+                <td>{% if l %}{{ l.row_count }} movies · {{ l.shown | int }} shown<br><span class="muted">{{ ts(l.generated_at) }}</span>{% else %}<span class="muted">none</span>{% endif %}</td>
+              {% endfor %}
+              <td><a href="{{ url_for('admin.recommendations', user=u.username) }}#preview">Preview</a></td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  {# ------------------------------------------------------------ preview #}
+  {% if preview %}
+    <h2 class="section-title" id="preview">What {{ preview_name }} sees now <span>preview, not marked as shown</span></h2>
+    <div class="grid">
+      {% for key in built %}
+        <section class="panel table-view">
+          <h3>{{ rows[key].title }}</h3>
+          {% if key in preview_stale %}
+            <p class="muted">Missing or older than {{ stale_hours }} hours: regenerated when {{ preview_name }} next opens the
+              main page (and hidden there if the new list is empty).</p>
+          {% endif %}
+          {% if preview[key] %}
+            <table>
+              <thead><tr><th scope="col" class="n">#</th><th scope="col">Movie</th><th scope="col" class="n">Score</th><th scope="col" class="n">Avg ★</th></tr></thead>
+              <tbody>
+                {% for m in preview[key] %}
+                  <tr><td class="n">{{ m.rank }}</td>
+                    <td><a href="{{ url_for('watch.watch_page', movie_id=m.movie_id) }}">{{ m.title }}</a>{% if m.release_year %} <span class="muted">({{ m.release_year }})</span>{% endif %}</td>
+                    <td class="n">{{ '%g' | format(m.score) }}</td>
+                    <td class="n">{{ '%.2f' | format(m.avg_score) if m.avg_score is not none else '–' }}</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          {% else %}
+            <p class="no-data">Empty{% if key == 'popular' %}: nobody watched anything in the last 7 days{% endif %}.</p>
+          {% endif %}
+        </section>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  <script>
+    (function () {
+      var form = document.getElementById("regen-form"), status = document.getElementById("regen-status");
+      form.addEventListener("submit", function (e) {
+        e.preventDefault();
+        var strategies = Array.prototype.map.call(form.querySelectorAll("input[name=strategies]:checked"),
+                                                  function (c) { return c.value; });
+        if (!strategies.length) { status.textContent = "Pick at least one list."; return; }
+        var button = form.querySelector("button");
+        button.disabled = true;
+        status.textContent = "Regenerating…";
+        fetch("{{ url_for('admin.regenerate_recommendations') }}", {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ username: form.username.value || null, strategies: strategies })
+        }).then(function (r) {
+          return r.json().then(function (body) { if (!r.ok) throw new Error(body.error.message); return body; });
+        }).then(function (body) {
+          var total = body.users.length, parts = strategies.map(function (s) {
+            return s + " " + body.users.reduce(function (n, u) { return n + u[s]; }, 0) + " rows";
+          });
+          status.textContent = "Done: " + total + " user" + (total === 1 ? "" : "s") + ", " + parts.join(", ") + ". Reloading…";
+          setTimeout(function () { location.reload(); }, 900);
+        }).catch(function (err) {
+          status.textContent = "Failed: " + err.message;
+          button.disabled = false;
+        });
+      });
+    })();
+  </script>
+{% endblock %}

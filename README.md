@@ -144,6 +144,8 @@ docker compose -f env/docker-compose.yml exec -T db mysql -urecco -preccopass --
 ├── db/init/               # SQL applied automatically on the container's first start
 │   ├── 01_schema.sql      # 10 tables, keys, constraints, indexes
 │   └── 02_sample_data.sql # Sample data (including demo accounts)
+├── docs/
+│   └── recommendations.md # How recommendations are built, ranked and shown (for the report)
 ├── sql/                   # SQL you run by hand
 │   ├── 03_queries.sql     # The 11 queries the app will send (%(name)s placeholders, for reference)
 │   └── 04_test_queries.sql# The same queries with concrete values (for testing)
@@ -305,6 +307,8 @@ docker compose -f env/docker-compose.yml exec -T db mysql -urecco -preccopass --
 ├── db/init/               # 컨테이너 최초 실행 시 자동 적용되는 SQL
 │   ├── 01_schema.sql      # 테이블 10개, 키, 제약 조건, 인덱스
 │   └── 02_sample_data.sql # 샘플 데이터 (데모 계정 포함)
+├── docs/
+│   └── recommendations.md # 추천 생성·순위·표시 방식 정리 (보고서용, 영어)
 ├── sql/                   # 직접 실행하는 SQL
 │   ├── 03_queries.sql     # 앱이 보낼 11개 쿼리 (%(name)s 플레이스홀더, 참고용)
 │   └── 04_test_queries.sql# 같은 쿼리를 실제 값으로 (테스트용)
