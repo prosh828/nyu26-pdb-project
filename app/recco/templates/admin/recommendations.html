@@ -4,9 +4,10 @@
 {% block content %}
   <header class="page-head">
     <h1>Recommendations</h1>
-    <p>Every user has three kinds of stored, ranked lists. Regenerating appends a new list per user and
-      strategy; the newest one is what users see. Lists also regenerate by themselves when a user opens the
-      site and their newest run is missing or older than {{ stale_hours }} hours.</p>
+    <p>Every user has four kinds of stored, ranked lists; the <code>strategy</code> column tells them apart.
+      Regenerating appends a new list per user and strategy; the newest one is what users see. Lists also
+      regenerate by themselves when a user opens the site and their newest run is missing or older than
+      {{ stale_hours }} hours.</p>
   </header>
 
   <h2 class="section-title">Strategies</h2>
@@ -17,11 +18,12 @@
       <tbody>
         {% set rules = {
           'genre': 'Unseen movies in the user\'s favourite genres and the genres of movies they rated ' ~ liked ~ ' or higher; best average first (at least ' ~ min_ratings ~ ' ratings). 24-hour rule applies.',
-          'item_cf': '"Because you liked X" for the user\'s ' ~ seeds ~ ' most recent liked movies: movies the same fans also rated ' ~ liked ~ '+, most co-raters first. 24-hour rule applies.',
+          'item_cf': 'Co-like, "Because you liked X", for the user\'s ' ~ seeds ~ ' most recent movies rated ' ~ liked ~ '+: cosine similarity of the two movies\' sets of fans (rated ' ~ liked ~ '+), at least ' ~ min_co ~ ' fans in common. 24-hour rule applies.',
+          'co_watch': 'Co-watch, "Because you watched X", for the user\'s ' ~ watch_seeds ~ ' most recently watched movies: cosine similarity of the sets of people who watched each movie (rated it at any score, or played ' ~ watched_progress ~ '%+), at least ' ~ min_co ~ ' in common. 24-hour rule applies.',
           'popular': 'This week\'s most-watched movies (distinct viewers), minus what the user has seen. A chart: no 24-hour rule.'} %}
         {% set by_strategy = {} %}
         {% for s in status %}{% set _ = by_strategy.update({s.strategy: s}) %}{% endfor %}
-        {% for key in ('genre', 'item_cf', 'popular') %}
+        {% for key in ('genre', 'item_cf', 'co_watch', 'popular') %}
           {% set s = by_strategy.get(key) %}
           <tr>
             <td><strong>{{ key }}</strong></td>
@@ -77,7 +79,7 @@
 
   <h2 class="section-title">Regenerate</h2>
   <section class="panel">
-    <p class="note">Recomputes all three strategies (up to {{ list_size }} movies per list) for every user who can
+    <p class="note">Recomputes all four strategies (up to {{ list_size }} movies per list) for every user who can
       sign in ({{ users.can_sign_in }} of {{ users.all }} users) and stores each result as a new ranked list. Each
       user is committed separately. Imported MovieLens raters cannot sign in, so their lists are never shown;
       include them only if you need their lists too (on the full data this takes a few minutes).</p>

@@ -30,6 +30,9 @@ class RecommendTestCase(WatchTestCase):
         patcher = mock.patch.object(recommend, "MIN_RATINGS", self.MIN_RATINGS)
         patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(recommend, "MIN_CO_USERS", 1)   # only 2-3 raters per movie
+        patcher.start()
+        self.addCleanup(patcher.stop)
         support.execute_checked(self.conn, "DELETE FROM recommendations")
         support.execute_checked(self.conn, """
             INSERT INTO movies (movie_id, title, release_year) VALUES
@@ -81,12 +84,21 @@ class GenerateTest(RecommendTestCase):
         self.assertEqual([(r["movie_id"], r["rec_rank"]) for r in self.stored("genre")], [(13, 1), (12, 2), (16, 3)])
         self.assertEqual(counts["genre"], 3)
 
-    def test_item_cf_uses_liked_seeds_and_co_raters(self):
+    def test_item_cf_uses_liked_seeds_and_cosine(self):
         self.generate()
         rows = self.stored("item_cf")
         self.assertEqual({r["seed_movie_id"] for r in rows}, {10})     # 11 was rated 3.0: not a seed
-        # Fans of 10 (admin, legacy) also liked 13 (2 fans), 12 (2), 14 (1, admin only).
-        self.assertEqual([r["movie_id"] for r in rows], [13, 12, 14])
+        # Fans of 10 (admin, legacy, so 2) also liked 12 (2 of its 2 likers), 13 (2 of 3), 14 (1 of 2).
+        # cosine = co / SQRT(likers * 2): 12 = 1.0, 13 = 0.816, 14 = 0.5.
+        self.assertEqual([r["movie_id"] for r in rows], [12, 13, 14])
+        scores = self.rows("""SELECT movie_id, score FROM recommendations WHERE strategy = 'item_cf'
+                              ORDER BY rec_rank""")
+        self.assertEqual([float(r["score"]) for r in scores], [1.0, 0.816, 0.5])
+
+    def test_item_cf_needs_enough_fans_in_common(self):
+        recommend.MIN_CO_USERS = 2
+        self.generate()
+        self.assertEqual([r["movie_id"] for r in self.stored("item_cf")], [12, 13])   # 14: 1 fan in common
 
     def test_finished_and_hidden_movies_are_excluded(self):
         support.execute_checked(self.conn, """
@@ -155,8 +167,9 @@ class ServeTest(RecommendTestCase):
         # 13 and 12 were shown in the genre list, so the 24-hour rule keeps them out of
         # "Because you liked Seed Space"; only 14 is left there.
         self.assertEqual(first["because-10"], [14])
+        self.assertEqual(first["watched-10"], [17])                  # co-watch: what is left
         shown = self.rows("SELECT COUNT(*) AS n FROM recommendations WHERE shown_at IS NOT NULL")[0]["n"]
-        self.assertEqual(shown, 4)
+        self.assertEqual(shown, 5)
         stamps = self.rows("SELECT rec_id, shown_at FROM recommendations WHERE shown_at IS NOT NULL ORDER BY rec_id")
         self.assertEqual(self.rows_api(), first)                    # refresh: same list
         self.assertEqual(self.rows("SELECT rec_id, shown_at FROM recommendations WHERE shown_at IS NOT NULL "
@@ -251,6 +264,56 @@ class ConcurrencyTest(RecommendTestCase):
             self.assertEqual(list(both), [])                    # no movie shown in both lists
 
 
+class CoWatchTest(RecommendTestCase):
+    """co_watch: "watched" = rated at any score or played to WATCHED_PROGRESS percent."""
+
+    def test_co_watch_counts_any_rating_not_only_likes(self):
+        counts = self.generate()
+        # alice's most recently watched: 11 (rated 11-02), then 10. Nobody else watched 11.
+        # Watchers of 10 besides alice: admin, legacy. Both watched 12, 13, 14, 16 (3 watchers each)
+        # and 17 (2 watchers, both rated it 2.0): 17 = 2/SQRT(2*2) = 1.0, the rest 2/SQRT(3*2).
+        rows = self.stored("co_watch")
+        self.assertEqual({r["seed_movie_id"] for r in rows}, {10})
+        self.assertEqual([r["movie_id"] for r in rows], [17, 14, 16, 13, 12])   # ties: by title
+        self.assertEqual((counts["co_watch"], counts["watch_seeds"]), (5, 2))
+        self.assertNotIn(17, [r["movie_id"] for r in self.stored("item_cf")])  # disliked: not co-like
+
+    def test_plays_count_as_watched_from_the_threshold(self):
+        support.execute_checked(self.conn, """
+            INSERT INTO view_events (user_id, movie_id, progress, viewed_at) VALUES
+              (%(alice)s, 16, %(p)s, '2026-11-20'), (%(alice)s, 15, %(low)s, '2026-11-21')""",
+            dict(self.ids, p=recommend.WATCHED_PROGRESS, low=recommend.WATCHED_PROGRESS - 1))
+        self.conn.commit()
+        self.generate()
+        # Seeds: 16 (played to the threshold, newest), then 11; 15 was played too little.
+        seeds = self.rows("""SELECT DISTINCT seed_movie_id FROM recommendations WHERE strategy = 'co_watch'""")
+        self.assertEqual({r["seed_movie_id"] for r in seeds}, {16})            # 11 has no other watchers
+
+    def test_strategy_flag_keeps_the_two_lists_apart(self):
+        self.generate()
+        rows = self.rows("""SELECT strategy, COUNT(*) AS n FROM recommendations
+                            WHERE seed_movie_id = 10 GROUP BY strategy ORDER BY strategy""")
+        self.assertEqual([(r["strategy"], r["n"]) for r in rows], [("co_watch", 5), ("item_cf", 3)])
+        with self.assertRaises(Exception):                                   # rec_seed_strategy_chk
+            support.execute_checked(self.conn, """
+                INSERT INTO recommendations (user_id, movie_id, strategy, seed_movie_id, rec_rank, score, generated_at)
+                VALUES (%(alice)s, 12, 'co_watch', NULL, 1, 1, '2026-12-01')""", self.ids)
+        self.conn.rollback()
+
+    def test_rows_on_the_page_do_not_repeat_movies_across_lists(self):
+        self.generate()
+        self.login()
+        rows = self.rows_api()
+        # Served in order: genre (13, 12, 16), co-like of 10, co-watch of 10. The 24-hour
+        # rule drops what an earlier personal list already showed.
+        self.assertEqual(rows["for-you"], [13, 12, 16])
+        self.assertEqual(rows["because-10"], [14])
+        self.assertEqual(rows["watched-10"], [17])
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn("Because You Watched Seed Space", html)
+        self.assertIn("Because You Liked Seed Space", html)
+
+
 class AdminRegenerateTest(RecommendTestCase):
     def test_only_admins_and_regenerate_all(self):
         self.assertEqual(self.client.get("/admin/recommendations").status_code, 302)
@@ -263,7 +326,7 @@ class AdminRegenerateTest(RecommendTestCase):
         html = resp.get_data(as_text=True)
         self.assertIn("Regenerated the lists of 3 users", html)
         self.assertIn("3 of 4 users", html)
-        for needle in ("genre", "item_cf", "popular", "Regenerate for every user"):
+        for needle in ("genre", "item_cf", "co_watch", "popular", "Regenerate for every user"):
             self.assertIn(needle, html)
         self.assertEqual(self.rows("""SELECT COUNT(*) AS n FROM recommendations
                                       WHERE user_id = %(u)s AND strategy = 'genre'""",

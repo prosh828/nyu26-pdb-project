@@ -1,18 +1,24 @@
 """Use cases 8 and 12: personal recommendations, stored as ranked lists.
 
-Three strategies (proposal section 5), each written by one INSERT ... SELECT
+Four strategies (proposal section 5, plus co-watch), each written by one INSERT ... SELECT
 from Part 2 query 8, so the ranking happens in SQL:
 
   genre     "Recommended for you": unseen movies in the user's favourite genres
             plus the genres of movies they rated 4.0 or higher, best average first
             (movies with at least MIN_RATINGS = 30 ratings; see docs/recommendations.md).
-  item_cf   "Because you liked X": for each seed X (the user's most recent movies
-            rated 4.0 or higher), other movies the people who liked X also liked,
-            ranked by how many of them did.
+  item_cf   co-like, "Because you liked X": for each seed X (the user's most recent
+            movies rated 4.0 or higher), movies whose "liked" set overlaps X's most,
+            by cosine similarity: co-likers / SQRT(likers of X * likers of Y).
+  co_watch  co-watch, "Because you watched X": the same over "watched" sets (rated at
+            any score, or played to WATCHED_PROGRESS percent), seeds = the user's
+            most recently watched movies.
+            The strategy column is the flag that tells the two item-to-item lists apart.
+            Both need at least MIN_CO_USERS people in common, so one or two shared fans
+            cannot make a movie look "similar" (see docs/item-to-item.md).
   popular   "Trending for you": the 7-day trending chart minus what the user has seen.
 
 Every list leaves out movies the user already rated, finished (progress >= 90)
-or hid. Personal lists (genre, item_cf) also skip movies shown in another personal
+or hid. Personal lists (genre, item_cf, co_watch) also skip movies shown in another personal
 list in the last 24 hours; the popular chart is exempt both ways.
 
 Generation (`generate_for_user`, `generate_all`) appends a new list with one
@@ -31,7 +37,7 @@ since generation, and stamps `shown_at` on the rows it displays, first time only
 so refreshing the page shows the same list and does not extend the 24-hour window.
 
 When lists are made: when a signed-in user opens `/`, `/home` or the API and their
-newest run is missing or older than STALE_AFTER_HOURS (24), all three strategies are
+newest run is missing or older than STALE_AFTER_HOURS (24), all four strategies are
 regenerated first (`refresh_if_stale`; the staleness is checked again after the lock,
 so parallel page loads regenerate once). Also on "Refresh my recommendations" and from
 the admin page (one user or everyone).
@@ -59,6 +65,9 @@ bp = Blueprint("recommend", __name__)
 
 LIST_SIZE = 10
 SEEDS_PER_USER = 3       # "Because you liked X" lists per user
+WATCH_SEEDS_PER_USER = 2 # "Because you watched X" lists per user
+MIN_CO_USERS = 5         # item-to-item: people who must share X and Y
+WATCHED_PROGRESS = 50    # co-watch: a play this far (percent) counts as watched
 LIKED = 4.0              # a rating of 4.0 or higher counts as "liked"
 FINISHED = 90            # progress >= 90 means finished
 # Genre list: only movies with at least this many ratings. With 3 (the Part 2 value) a
@@ -68,7 +77,7 @@ FINISHED = 90            # progress >= 90 means finished
 MIN_RATINGS = 30
 STALE_AFTER_HOURS = 24   # lists older than this are regenerated when the user next visits
 
-# --- Part 2 query (8): generate the three lists ---------------------------------
+# --- Part 2 query (8): generate the lists ---------------------------------
 # Exclusions shared by all strategies. %(user_id)s is the user the list is for.
 NOT_SEEN = """
       AND  NOT EXISTS (SELECT 1 FROM ratings r0                      -- already rated
@@ -139,29 +148,78 @@ SELECT %(user_id)s, c.movie_id, 'popular', NULL,
 FROM   candidates c
 """
 
-# 8c: "Because you liked X", one list per seed movie X
+# 8c: co-like, "Because you liked X" (strategy 'item_cf'), one list per seed movie X.
+# Cosine similarity of the "liked" sets, so popular movies do not win every list.
 ITEM_CF_SQL = """
 INSERT INTO recommendations
        (user_id, movie_id, strategy, seed_movie_id, rec_rank, score, generated_at)
-WITH candidates AS (       -- Q7 for the seed movie
-    SELECT m.movie_id, m.title,
-           COUNT(*)     AS co_raters,
-           AVG(r.score) AS avg_co_score
-    FROM   ratings r
-    JOIN   movies  m ON m.movie_id = r.movie_id
-    WHERE  r.user_id IN (SELECT x.user_id FROM ratings x            -- people who liked X
-                         WHERE x.movie_id = %(seed_movie_id)s
-                           AND x.score   >= %(liked)s
-                           AND x.user_id <> %(user_id)s)
-      AND  r.score    >= %(liked)s                                  -- ... and also liked this
-      AND  r.movie_id <> %(seed_movie_id)s""" + NOT_SEEN + NOT_SHOWN_24H + """
-    GROUP BY m.movie_id, m.title
-    ORDER BY co_raters DESC, avg_co_score DESC, m.title
+WITH fans AS (             -- people other than the user who liked X
+    SELECT x.user_id FROM ratings x
+    WHERE  x.movie_id = %(seed_movie_id)s AND x.score >= %(liked)s AND x.user_id <> %(user_id)s
+), co AS (                 -- how many of them also liked each other movie
+    SELECT r.movie_id, COUNT(*) AS co_users
+    FROM   ratings r JOIN fans f ON f.user_id = r.user_id
+    WHERE  r.score >= %(liked)s AND r.movie_id <> %(seed_movie_id)s
+    GROUP BY r.movie_id
+    HAVING COUNT(*) >= %(min_co)s
+), likers AS (             -- how many people liked each of those movies at all
+    SELECT r.movie_id, COUNT(*) AS n_users
+    FROM   ratings r JOIN co ON co.movie_id = r.movie_id
+    WHERE  r.score >= %(liked)s AND r.user_id <> %(user_id)s
+    GROUP BY r.movie_id
+), candidates AS (
+    SELECT m.movie_id, m.title, co.co_users,
+           co.co_users / SQRT(l.n_users * (SELECT COUNT(*) FROM fans)) AS cosine
+    FROM   co
+    JOIN   likers l ON l.movie_id = co.movie_id
+    JOIN   movies m ON m.movie_id = co.movie_id
+    WHERE  TRUE""" + NOT_SEEN + NOT_SHOWN_24H + """
+    ORDER BY cosine DESC, co.co_users DESC, m.title
     LIMIT %(list_size)s
 )
 SELECT %(user_id)s, c.movie_id, 'item_cf', %(seed_movie_id)s,
-       ROW_NUMBER() OVER (ORDER BY c.co_raters DESC, c.avg_co_score DESC, c.title),
-       c.co_raters, %(gen_at)s
+       ROW_NUMBER() OVER (ORDER BY c.cosine DESC, c.co_users DESC, c.title),
+       ROUND(c.cosine, 3), %(gen_at)s
+FROM   candidates c
+"""
+
+# 8d: co-watch, "Because you watched X" (strategy 'co_watch'), one list per seed movie X.
+# "Watched" = rated at any score (MovieLens has no viewing log) or played to
+# WATCHED_PROGRESS percent. Same cosine as 8c over the watched sets.
+CO_WATCH_SQL = """
+INSERT INTO recommendations
+       (user_id, movie_id, strategy, seed_movie_id, rec_rank, score, generated_at)
+WITH watched AS (
+    SELECT user_id, movie_id FROM ratings
+    UNION
+    SELECT user_id, movie_id FROM view_events WHERE progress >= %(watched_progress)s
+), fans AS (               -- people other than the user who watched X
+    SELECT w.user_id FROM watched w
+    WHERE  w.movie_id = %(seed_movie_id)s AND w.user_id <> %(user_id)s
+), co AS (                 -- how many of them also watched each other movie
+    SELECT w.movie_id, COUNT(*) AS co_users
+    FROM   watched w JOIN fans f ON f.user_id = w.user_id
+    WHERE  w.movie_id <> %(seed_movie_id)s
+    GROUP BY w.movie_id
+    HAVING COUNT(*) >= %(min_co)s
+), watchers AS (           -- how many people watched each of those movies at all
+    SELECT w.movie_id, COUNT(*) AS n_users
+    FROM   watched w JOIN co ON co.movie_id = w.movie_id
+    WHERE  w.user_id <> %(user_id)s
+    GROUP BY w.movie_id
+), candidates AS (
+    SELECT m.movie_id, m.title, co.co_users,
+           co.co_users / SQRT(wt.n_users * (SELECT COUNT(*) FROM fans)) AS cosine
+    FROM   co
+    JOIN   watchers wt ON wt.movie_id = co.movie_id
+    JOIN   movies m    ON m.movie_id  = co.movie_id
+    WHERE  TRUE""" + NOT_SEEN + NOT_SHOWN_24H + """
+    ORDER BY cosine DESC, co.co_users DESC, m.title
+    LIMIT %(list_size)s
+)
+SELECT %(user_id)s, c.movie_id, 'co_watch', %(seed_movie_id)s,
+       ROW_NUMBER() OVER (ORDER BY c.cosine DESC, c.co_users DESC, c.title),
+       ROUND(c.cosine, 3), %(gen_at)s
 FROM   candidates c
 """
 
@@ -170,6 +228,18 @@ SEEDS_SQL = """
 SELECT movie_id FROM ratings
 WHERE  user_id = %(user_id)s AND score >= %(liked)s
 ORDER BY rated_at DESC, movie_id DESC
+LIMIT %(seeds)s
+"""
+# Co-watch seeds: the user's most recently watched movies (rated, or played far enough).
+WATCH_SEEDS_SQL = """
+SELECT w.movie_id, MAX(w.at) AS last_watched
+FROM  (SELECT movie_id, rated_at AS at FROM ratings
+       WHERE  user_id = %(user_id)s
+       UNION ALL
+       SELECT movie_id, viewed_at FROM view_events
+       WHERE  user_id = %(user_id)s AND progress >= %(watched_progress)s) AS w
+GROUP BY w.movie_id
+ORDER BY last_watched DESC, w.movie_id DESC
 LIMIT %(seeds)s
 """
 # generated_at is part of the UNIQUE list keys and has 1-second precision, so a
@@ -218,14 +288,14 @@ SET    shown_at = GREATEST(UTC_TIMESTAMP(), generated_at)   -- CHECK: shown_at >
 WHERE  rec_id IN %(rec_ids)s
   AND  shown_at IS NULL
 """
-# Seeds of the user's newest "Because you liked X" run, most recently liked first.
+# Seeds of the user's newest item-to-item run of one strategy, in seed order.
 LATEST_SEEDS_SQL = """
 SELECT r.seed_movie_id, s.title, MIN(r.rec_id) AS first_rec
 FROM   recommendations r
 JOIN   movies s ON s.movie_id = r.seed_movie_id
-WHERE  r.user_id = %(user_id)s AND r.strategy = 'item_cf'
+WHERE  r.user_id = %(user_id)s AND r.strategy = %(strategy)s
   AND  r.generated_at = (SELECT MAX(generated_at) FROM recommendations
-                         WHERE user_id = %(user_id)s AND strategy = 'item_cf')
+                         WHERE user_id = %(user_id)s AND strategy = %(strategy)s)
 GROUP BY r.seed_movie_id, s.title
 ORDER BY first_rec
 """
@@ -252,7 +322,7 @@ SELECT strategy,
        SUM(shown_at IS NOT NULL)            AS rows_shown
 FROM   recommendations
 GROUP BY strategy
-ORDER BY FIELD(strategy, 'genre', 'item_cf', 'popular')
+ORDER BY FIELD(strategy, 'genre', 'item_cf', 'co_watch', 'popular')
 """
 # Imported MovieLens raters have the placeholder hash '!' and can never sign in, so
 # their lists would never be shown. They are included only when asked for: on the
@@ -273,7 +343,8 @@ def _utc_now():
 
 def _params(user_id, gen_at, **extra):
     return dict(user_id=user_id, gen_at=gen_at, liked=LIKED, finished=FINISHED,
-                min_ratings=MIN_RATINGS, list_size=LIST_SIZE, **extra)
+                min_ratings=MIN_RATINGS, list_size=LIST_SIZE, min_co=MIN_CO_USERS,
+                watched_progress=WATCHED_PROGRESS, **extra)
 
 
 def _run_time(cur, user_id, gen_at=None):
@@ -287,11 +358,13 @@ def _run_time(cur, user_id, gen_at=None):
 
 
 def generate_for_user(conn, user_id, gen_at=None, only_if_stale=False):
-    """Append a new genre, popular and item_cf lists for one user, in one transaction.
+    """Append new genre, popular, item_cf (co-like) and co_watch lists for one user,
+    in one transaction.
 
     With only_if_stale, nothing is generated when (re-checked after the lock) the
     user's newest run is younger than STALE_AFTER_HOURS. Returns
-    {"genre": rows, "popular": rows, "item_cf": rows, "seeds": n}, or None when skipped."""
+    {"genre": rows, "popular": rows, "item_cf": rows, "co_watch": rows,
+     "seeds": liked seeds, "watch_seeds": watched seeds}, or None when skipped."""
     try:
         with conn.cursor() as cur:
             cur.execute(LOCK_USER_SQL, {"user_id": user_id})   # held until the commit below
@@ -302,16 +375,23 @@ def generate_for_user(conn, user_id, gen_at=None, only_if_stale=False):
                     return None
             gen_at = _run_time(cur, user_id, gen_at)
             p = _params(user_id, gen_at)
-            counts = {"genre": cur.execute(GENRE_SQL, p), "popular": cur.execute(POPULAR_SQL, p), "item_cf": 0}
+            counts = {"genre": cur.execute(GENRE_SQL, p), "popular": cur.execute(POPULAR_SQL, p),
+                      "item_cf": 0, "co_watch": 0}
             cur.execute(SEEDS_SQL, {"user_id": user_id, "liked": LIKED, "seeds": SEEDS_PER_USER})
             seeds = [r["movie_id"] for r in cur.fetchall()]
             for seed in seeds:
                 counts["item_cf"] += cur.execute(ITEM_CF_SQL, _params(user_id, gen_at, seed_movie_id=seed))
+            cur.execute(WATCH_SEEDS_SQL, {"user_id": user_id, "watched_progress": WATCHED_PROGRESS,
+                                          "seeds": WATCH_SEEDS_PER_USER})
+            watch_seeds = [r["movie_id"] for r in cur.fetchall()]
+            for seed in watch_seeds:
+                counts["co_watch"] += cur.execute(CO_WATCH_SQL, _params(user_id, gen_at, seed_movie_id=seed))
         conn.commit()
     except Exception:
-        conn.rollback()        # all three lists or none, and the lock is released
+        conn.rollback()        # all lists or none, and the lock is released
         raise
     counts["seeds"] = len(seeds)
+    counts["watch_seeds"] = len(watch_seeds)
     return counts
 
 
@@ -325,18 +405,18 @@ def generate_all(conn, gen_at=None, include_imported=False):
         cur.execute(USER_IDS_SQL, {"include_imported": bool(include_imported)})
         user_ids = [r["user_id"] for r in cur.fetchall()]
     conn.commit()
-    total = {"users": 0, "genre": 0, "popular": 0, "item_cf": 0}
+    total = {"users": 0, "genre": 0, "popular": 0, "item_cf": 0, "co_watch": 0}
     for user_id in user_ids:
         counts = generate_for_user(conn, user_id, gen_at)
         total["users"] += 1
-        for key in ("genre", "popular", "item_cf"):
+        for key in ("genre", "popular", "item_cf", "co_watch"):
             total[key] += counts[key]
     total["seconds"] = round(time.monotonic() - started, 1)
     return total
 
 
 def refresh_if_stale(conn, user_id):
-    """Regenerate all three lists when the user's newest run is missing or older than
+    """Regenerate all lists when the user's newest run is missing or older than
     STALE_AFTER_HOURS. Cheap check first; generate_for_user checks again under the lock."""
     with conn.cursor() as cur:
         cur.execute(STALE_SQL, {"user_id": user_id, "hours": STALE_AFTER_HOURS})
@@ -377,10 +457,11 @@ def popular_is_current(conn, user_id):
 
 
 def build_rows(conn, user_id, stamp=True):
-    """The user's recommendation rows (genre, one per "Because you liked X" seed, popular).
+    """The user's recommendation rows (genre, one per "Because you liked X" seed, one per
+    "Because you watched X" seed, popular).
 
-    Order matters for the 24-hour rule: the genre list is served first, so a movie
-    it shows is left out of the "Because you liked X" lists. With stamp=False
+    Order matters for the 24-hour rule: lists are served in that order, so a movie an
+    earlier row shows is left out of the later personal rows. With stamp=False
     (admin preview) nothing is generated or stamped."""
     rows = []
     movies = serve(conn, user_id, "genre", stamp=stamp)
@@ -388,18 +469,19 @@ def build_rows(conn, user_id, stamp=True):
         rows.append({"key": "for-you", "strategy": "genre", "title": "Recommended for You",
                      "description": "Top-rated movies in your favourite genres and the genres you rate highly.",
                      "movies": movies})
-    with conn.cursor() as cur:
-        cur.execute(LATEST_SEEDS_SQL, {"user_id": user_id})
-        seeds = cur.fetchall()
-    conn.commit()
-    for seed in seeds:
-        movies = serve(conn, user_id, "item_cf", seed["seed_movie_id"], stamp=stamp)
-        if movies:
-            rows.append({"key": f"because-{seed['seed_movie_id']}", "strategy": "item_cf",
-                         "seed_movie_id": seed["seed_movie_id"],
-                         "title": f"Because You Liked {seed['title']}",
-                         "description": f"Members who liked {seed['title']} also liked these.",
-                         "movies": movies})
+    for strategy, key, verb in (("item_cf", "because", "Liked"), ("co_watch", "watched", "Watched")):
+        with conn.cursor() as cur:
+            cur.execute(LATEST_SEEDS_SQL, {"user_id": user_id, "strategy": strategy})
+            seeds = cur.fetchall()
+        conn.commit()
+        for seed in seeds:
+            movies = serve(conn, user_id, strategy, seed["seed_movie_id"], stamp=stamp)
+            if movies:
+                rows.append({"key": f"{key}-{seed['seed_movie_id']}", "strategy": strategy,
+                             "seed_movie_id": seed["seed_movie_id"],
+                             "title": f"Because You {verb} {seed['title']}",
+                             "description": f"Members who {verb.lower()} {seed['title']} also {verb.lower()} these.",
+                             "movies": movies})
     movies = serve(conn, user_id, "popular", stamp=stamp) if popular_is_current(conn, user_id) else []
     if movies:
         rows.append({"key": "trending-for-you", "strategy": "popular", "title": "Trending You Haven't Seen",
@@ -433,7 +515,8 @@ def load_status():
 def refresh():
     counts = generate_for_user(db.get_db(), load_current_user()["user_id"])
     flash(f"New recommendations: {counts['genre']} for you, {counts['item_cf']} from "
-          f"{counts['seeds']} movies you liked, {counts['popular']} trending.", "success")
+          f"{counts['seeds']} movies you liked, {counts['co_watch']} from {counts['watch_seeds']} "
+          f"movies you watched, {counts['popular']} trending.", "success")
     return redirect(url_for("pages.home"))
 
 
@@ -468,12 +551,14 @@ def admin_page():
                 return redirect(url_for("recommend.admin_page"))
             counts = generate_for_user(conn, target["user_id"])
             flash(f"Regenerated the lists of {target['username']}: {counts['genre']} genre rows, "
-                  f"{counts['item_cf']} item-to-item rows ({counts['seeds']} seeds), "
+                  f"{counts['item_cf']} co-like rows ({counts['seeds']} seeds), "
+                  f"{counts['co_watch']} co-watch rows ({counts['watch_seeds']} seeds), "
                   f"{counts['popular']} popular rows.", "success")
             return redirect(url_for("recommend.admin_page", preview=target["user_id"]) + "#preview")
         summary = generate_all(conn, include_imported=request.form.get("include_imported") == "1")
         flash(f"Regenerated the lists of {summary['users']} users in {summary['seconds']} s: "
-              f"{summary['genre']} genre rows, {summary['item_cf']} item-to-item rows, "
+              f"{summary['genre']} genre rows, {summary['item_cf']} co-like rows, "
+              f"{summary['co_watch']} co-watch rows, "
               f"{summary['popular']} popular rows.", "success")
         return redirect(url_for("recommend.admin_page"))
     status, users = load_status()
@@ -484,5 +569,7 @@ def admin_page():
     preview_user = _app_user(conn, request.args.get("preview"))
     preview = build_rows(conn, preview_user["user_id"], stamp=False) if preview_user else None
     return render_template("admin/recommendations.html", status=status, users=users, list_size=LIST_SIZE,
-                           seeds=SEEDS_PER_USER, liked=LIKED, min_ratings=MIN_RATINGS, app_users=app_users,
-                           preview_user=preview_user, preview=preview, stale_hours=STALE_AFTER_HOURS)
+                           seeds=SEEDS_PER_USER, watch_seeds=WATCH_SEEDS_PER_USER, liked=LIKED,
+                           min_ratings=MIN_RATINGS, min_co=MIN_CO_USERS, watched_progress=WATCHED_PROGRESS,
+                           app_users=app_users, preview_user=preview_user, preview=preview,
+                           stale_hours=STALE_AFTER_HOURS)
