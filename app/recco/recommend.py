@@ -16,7 +16,16 @@ or hid. Personal lists (genre, item_cf) also skip movies shown in another person
 list in the last 24 hours; the popular chart is exempt both ways.
 
 Generation (`generate_for_user`, `generate_all`) appends a new list with one
-`generated_at` per run; older lists stay as history. Serving (`serve`, Part 2
+`generated_at` per run; older lists stay as history. A run that finds no candidate
+for a strategy (e.g. everything was shown in the last 24 hours) stores nothing for
+it, so the newest earlier list of that strategy stays the one that is served; its
+rows still drop anything rated, finished or hidden since.
+
+Concurrency: generating and serving both start by locking the user's row
+(`SELECT ... FOR UPDATE` on users), so two requests for the same user (a double
+click on "Refresh", two open tabs) run one after the other. Without the lock they
+could pick the same generated_at (UNIQUE error) or both show a movie that the
+24-hour rule should have kept out of one of the lists. Serving (`serve`, Part 2
 query 9) reads the newest list of a strategy, drops rows that became invalid
 since generation, and stamps `shown_at` on the rows it displays, first time only,
 so refreshing the page shows the same list and does not extend the 24-hour window.
@@ -149,6 +158,8 @@ LIMIT %(seeds)s
 # generated_at is part of the UNIQUE list keys and has 1-second precision, so a
 # new run for the same user always gets a later timestamp than the previous one.
 LAST_RUN_SQL = "SELECT MAX(generated_at) AS last FROM recommendations WHERE user_id = %(user_id)s"
+# Serialises generation and serving per user (see the module docstring).
+LOCK_USER_SQL = "SELECT user_id FROM users WHERE user_id = %(user_id)s FOR UPDATE"
 
 # --- Part 2 query (9): serve the newest list and stamp what was shown ------------
 SERVE_SQL = """
@@ -247,15 +258,20 @@ def generate_for_user(conn, user_id, gen_at=None):
     """Append a new genre, popular and item_cf lists for one user, in one transaction.
 
     Returns {"genre": rows, "popular": rows, "item_cf": rows, "seeds": n}."""
-    with conn.cursor() as cur:
-        gen_at = _run_time(cur, user_id, gen_at)
-        p = _params(user_id, gen_at)
-        counts = {"genre": cur.execute(GENRE_SQL, p), "popular": cur.execute(POPULAR_SQL, p), "item_cf": 0}
-        cur.execute(SEEDS_SQL, {"user_id": user_id, "liked": LIKED, "seeds": SEEDS_PER_USER})
-        seeds = [r["movie_id"] for r in cur.fetchall()]
-        for seed in seeds:
-            counts["item_cf"] += cur.execute(ITEM_CF_SQL, _params(user_id, gen_at, seed_movie_id=seed))
-    conn.commit()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(LOCK_USER_SQL, {"user_id": user_id})   # held until the commit below
+            gen_at = _run_time(cur, user_id, gen_at)
+            p = _params(user_id, gen_at)
+            counts = {"genre": cur.execute(GENRE_SQL, p), "popular": cur.execute(POPULAR_SQL, p), "item_cf": 0}
+            cur.execute(SEEDS_SQL, {"user_id": user_id, "liked": LIKED, "seeds": SEEDS_PER_USER})
+            seeds = [r["movie_id"] for r in cur.fetchall()]
+            for seed in seeds:
+                counts["item_cf"] += cur.execute(ITEM_CF_SQL, _params(user_id, gen_at, seed_movie_id=seed))
+        conn.commit()
+    except Exception:
+        conn.rollback()        # all three lists or none, and the lock is released
+        raise
     counts["seeds"] = len(seeds)
     return counts
 
@@ -282,13 +298,18 @@ def generate_all(conn, gen_at=None, include_imported=False):
 
 def serve(conn, user_id, strategy, seed_movie_id=None):
     """Rows of the newest list to display now; stamps their shown_at (first time only)."""
-    with conn.cursor() as cur:
-        cur.execute(SERVE_SQL, {"user_id": user_id, "strategy": strategy,
-                                "seed_movie_id": seed_movie_id, "finished": FINISHED})
-        rows = cur.fetchall()
-        if rows:
-            cur.execute(STAMP_SQL, {"rec_ids": tuple(r["rec_id"] for r in rows)})
-    conn.commit()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(LOCK_USER_SQL, {"user_id": user_id})   # held until the commit below
+            cur.execute(SERVE_SQL, {"user_id": user_id, "strategy": strategy,
+                                    "seed_movie_id": seed_movie_id, "finished": FINISHED})
+            rows = cur.fetchall()
+            if rows:
+                cur.execute(STAMP_SQL, {"rec_ids": tuple(r["rec_id"] for r in rows)})
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     return [{"movie_id": r["movie_id"], "title": r["title"], "release_year": r["release_year"],
              "poster_url": r["poster_url"], "rank": r["rec_rank"], "score": float(r["score"]),
              "avg_score": round(float(r["avg_score"]), 2) if r["avg_score"] is not None else None}

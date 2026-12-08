@@ -94,6 +94,7 @@ class SearchApiTest(unittest.TestCase):
         body = self.api(q="a")
         self.assertEqual(body["matches"], [])
         self.assertEqual(body["fill"], [])
+        self.assertFalse(body["browse"])
 
     def test_fill_uses_genres_of_best_match_and_is_top_rated(self):
         body = self.api(q=self.movie["title"])
@@ -168,6 +169,34 @@ class SearchApiTest(unittest.TestCase):
         self.assertEqual((body["query"]["year_from"], body["query"]["year_to"]), (None, None))
         body = self.api(q="ab", year_from="2010", year_to="1990")      # swapped, not rejected
         self.assertEqual((body["query"]["year_from"], body["query"]["year_to"]), (1990, 2010))
+
+    def test_filters_without_a_title_browse_most_rated_first(self):
+        gid = self.movie["genre_id"]
+        body = self.api(genre=gid)
+        self.assertTrue(body["browse"])
+        self.assertEqual(body["fill"], [])
+        self.assertTrue(0 < len(body["matches"]) <= search.MAX_RESULTS)
+        counts = [m["rating_count"] for m in body["matches"]]
+        self.assertEqual(counts, sorted(counts, reverse=True))
+        for m in body["matches"]:
+            rows = self.sql_all("SELECT 1 FROM movie_genres WHERE movie_id = %(m)s AND genre_id = %(g)s",
+                                {"m": m["movie_id"], "g": gid})
+            self.assertTrue(rows, m["title"])
+        year = self.sql_one_year()
+        body = self.api(year_from=year, year_to=year)
+        self.assertIn(self.movie["movie_id"], [m["movie_id"] for m in body["matches"]])
+        self.assertTrue(all(m["release_year"] == year for m in body["matches"]))
+        body = self.api(min_rating="4.5", q="a")                # 1 letter: still filter-only browse
+        self.assertTrue(body["browse"])
+        self.assertTrue(all(m["avg_score"] >= 4.5 for m in body["matches"]))
+
+    def test_no_title_and_no_filter_shows_nothing(self):
+        body = self.api()
+        self.assertEqual((body["matches"], body["browse"]), ([], False))
+        html = self.client.get("/search").get_data(as_text=True)
+        self.assertIn("or pick a genre", html)
+        html = self.client.get("/search?genre=%d" % self.movie["genre_id"]).get_data(as_text=True)
+        self.assertIn("Movies matching your filters", html)
 
     def sql_one_year(self):
         rows = self.sql_all("SELECT release_year FROM movies WHERE movie_id = %(m)s",
